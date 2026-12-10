@@ -34,7 +34,7 @@ impl EmailSender {
     }
 
     #[cfg(test)]
-    fn test_resend(endpoint: String) -> Self {
+    pub(crate) fn test_resend(endpoint: String) -> Self {
         Self::Resend {
             api_key: "test-key".to_string(),
             from: "test@example.com".to_string(),
@@ -71,6 +71,13 @@ impl EmailSender {
     }
 
     async fn send(&self, to: &str, subject: &str, html: &str) -> Result<(), String> {
+        // example.com and friends are reserved (RFC 2606) and can never be
+        // delivered to, and a real provider may refuse them; log instead so
+        // e2e specs that invite made-up addresses do not depend on one.
+        if is_reserved_address(to) {
+            log::info!("not sending \"{subject}\" to reserved address {to}");
+            return Ok(());
+        }
         match self {
             Self::Console => {
                 log::info!("would send \"{subject}\" to {to}: {html}");
@@ -111,6 +118,11 @@ impl EmailSender {
             }
         }
     }
+}
+
+fn is_reserved_address(to: &str) -> bool {
+    let domain = to.rsplit('@').next().unwrap_or("").trim().to_lowercase();
+    ["example.com", "example.org", "example.net"].contains(&domain.as_str())
 }
 
 const TEST_EMAIL_HTML: &str = "<p>Automated deployment check for Gazebo — nothing to do here.</p>";
@@ -156,7 +168,7 @@ mod tests {
     async fn console_send_password_reset_always_succeeds() {
         let result = EmailSender::Console
             .send_password_reset(
-                "someone@example.com",
+                "someone@gazebo.test",
                 "https://example.com/reset-password?token=abc",
             )
             .await;
@@ -167,7 +179,7 @@ mod tests {
     async fn console_send_invite_always_succeeds() {
         let result = EmailSender::Console
             .send_invite(
-                "someone@example.com",
+                "someone@gazebo.test",
                 "https://example.com/signup?token=abc",
             )
             .await;
@@ -177,7 +189,7 @@ mod tests {
     #[tokio::test]
     async fn console_send_test_email_fails_since_it_proves_nothing() {
         let result = EmailSender::Console
-            .send_test_email("someone@example.com")
+            .send_test_email("someone@gazebo.test")
             .await;
         assert!(result.is_err());
     }
@@ -196,7 +208,7 @@ mod tests {
         let sender = EmailSender::test_resend(format!("{}/emails", server.uri()));
         let result = sender
             .send_password_reset(
-                "someone@example.com",
+                "someone@gazebo.test",
                 "https://example.com/reset-password?token=abc",
             )
             .await;
@@ -213,9 +225,24 @@ mod tests {
             .await;
 
         let sender = EmailSender::test_resend(format!("{}/emails", server.uri()));
-        let result = sender.send_test_email("someone@example.com").await;
+        let result = sender.send_test_email("someone@gazebo.test").await;
         let err = result.expect_err("a 422 from Resend should surface as Err");
         assert!(err.contains("422"));
         assert!(err.contains("invalid from address"));
+    }
+
+    #[tokio::test]
+    async fn reserved_example_addresses_never_reach_the_provider() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(422))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let sender = EmailSender::test_resend(format!("{}/emails", server.uri()));
+        sender
+            .send_invite("invite-spec-1@Example.com", "https://x/signup?token=a")
+            .await
+            .expect("a reserved address is logged, not sent");
     }
 }
