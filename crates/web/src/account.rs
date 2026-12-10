@@ -45,16 +45,34 @@ pub async fn create_invite(email: String) -> Result<(), ServerFnError> {
     let state = expect_context::<crate::state::AppState>();
     let base_url =
         std::env::var("APP_BASE_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
-    let token = crate::auth::create_invite(&state.db_pool, user.id, &email)
-        .await
-        .map_err(ServerFnError::new)?;
+    invite_and_email(
+        &state.db_pool,
+        &state.email_sender,
+        user.id,
+        &email,
+        &base_url,
+    )
+    .await
+    .map_err(ServerFnError::new)
+}
+
+/// Mints the invite, then emails the link. A refused email does *not* undo
+/// the invite: the row stays redeemable, and the inviter is told (the error
+/// shows on the account page) so they can retry or pass the link on.
+#[cfg(feature = "ssr")]
+async fn invite_and_email(
+    pool: &sqlx::PgPool,
+    sender: &crate::email::EmailSender,
+    inviter_id: Uuid,
+    email: &str,
+    base_url: &str,
+) -> Result<(), String> {
+    let token = crate::auth::create_invite(pool, inviter_id, email).await?;
     let link = format!("{base_url}/signup?token={token}");
-    if let Err(e) = state.email_sender.send_invite(&email, &link).await {
-        return Err(ServerFnError::new(format!(
-            "invite created, but the email failed to send: {e}"
-        )));
-    }
-    Ok(())
+    sender
+        .send_invite(email, &link)
+        .await
+        .map_err(|e| format!("invite created, but the email failed to send: {e}"))
 }
 
 /// Creates a new account by redeeming an invite token. This is now the
@@ -230,4 +248,62 @@ pub async fn user_stats() -> Result<Stats, ServerFnError> {
             })
             .collect(),
     })
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::*;
+    use crate::email::EmailSender;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn inviter(pool: &sqlx::PgPool) -> Uuid {
+        let session = crate::auth::sign_up(pool, "inviter@example.com", "Inviter", "correct-horse")
+            .await
+            .unwrap();
+        crate::auth::user_for_session(pool, &session)
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_refused_email_reports_the_failure_but_keeps_the_invite(pool: sqlx::PgPool) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&server)
+            .await;
+        let sender = EmailSender::test_resend(server.uri());
+        let id = inviter(&pool).await;
+
+        let err = invite_and_email(&pool, &sender, id, "friend@gazebo.test", "http://x")
+            .await
+            .expect_err("a refused send must be reported to the inviter");
+        assert!(err.contains("email failed to send"), "{err}");
+        assert!(err.contains("422"), "{err}");
+
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM invites WHERE email = $1")
+            .bind("friend@gazebo.test")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "the invite stays redeemable");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_example_com_invite_never_reaches_the_provider(pool: sqlx::PgPool) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(422))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let sender = EmailSender::test_resend(server.uri());
+        let id = inviter(&pool).await;
+
+        invite_and_email(&pool, &sender, id, "invite-spec-1@example.com", "http://x")
+            .await
+            .expect("an address that can never be real is not sent to");
+    }
 }
