@@ -6,14 +6,11 @@ import { uniqueWord, deleteInvitedTestUser, withServerCall, waitForHydration } f
 // path end to end, through the actual UI on both ends, using the signed-in
 // shared test account (auth.setup.ts's default storageState) as the
 // inviter. The email send itself can't be observed as a real delivery:
-// every environment that sends mail (preview, prod) uses Resend's sandbox
-// sender, which refuses anyone but the account owner's own verified
-// address as a recipient (see helpers.ts's RESEND_ALLOWED_EMAIL) — so,
-// same precedent auth.spec.ts's password-reset test already set, this
-// reads the invite token straight out of Postgres instead of out of an
-// inbox. create_invite still has to actually run and write a redeemable
-// row for that read to find anything, so the email failure is itself a
-// meaningful part of what this proves, not a bypass of it.
+// every environment that sends mail (preview, prod) uses Resend, which may
+// refuse an address that is not real, so EmailSender never sends to the
+// reserved example.com/.org/.net domains this spec invites: it logs instead
+// and create_invite succeeds without a real send. The token is read
+// straight out of Postgres, as auth.spec.ts does for password reset.
 test("creating an invite and signing up through it creates a working account", async ({
   page,
   browser,
