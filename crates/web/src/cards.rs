@@ -453,6 +453,18 @@ pub async fn import_card_image(provider: String, id: String) -> Result<String, S
         .upload_card_image(&state.db_pool, &content_type, &bytes)
         .await
         .map_err(ServerFnError::new)
+        .map(|uploaded| {
+            if uploaded.thumbnail_pending {
+                // Tell the caller the image was saved without a thumbnail.
+                expect_context::<leptos_axum::ResponseOptions>().insert_header(
+                    axum::http::HeaderName::from_static("x-thumbnail-pending"),
+                    axum::http::HeaderValue::from_static(
+                        "image saved without a thumbnail; a retry is pending",
+                    ),
+                );
+            }
+            uploaded.url
+        })
 }
 
 #[server]

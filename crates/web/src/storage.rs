@@ -30,6 +30,7 @@ pub struct Storage {
     client: Client,
     bucket: String,
     public_base_url: String,
+    decode_gate: std::sync::Arc<crate::thumbnail::DecodeGate>,
 }
 
 impl Storage {
@@ -79,6 +80,7 @@ impl Storage {
             client,
             bucket,
             public_base_url,
+            decode_gate: crate::thumbnail::shared_gate(),
         })
     }
 
@@ -122,52 +124,109 @@ impl Storage {
 
     /// Uploads an image for a card, plus a small preview of it when one
     /// helps (see `thumbnail::make_thumbnail`), and records the pairing in
-    /// `image_thumbnails`. Returns the full image's URL. A thumbnail that
-    /// can't be made or stored is logged and skipped — the card just falls
-    /// back to showing the full image, which is no worse than before.
+    /// `image_thumbnails`. A thumbnail that can't be made or stored is
+    /// logged and skipped — the card just falls back to showing the full
+    /// image, which is no worse than before. An image over
+    /// `thumbnail::MAX_IMAGE_BYTES` is refused. When no decode slot came
+    /// free in time, the upload is kept, no thumbnail row is written (so the
+    /// backfill retries it) and `thumbnail_pending` tells the caller.
     pub async fn upload_card_image(
         &self,
         pool: &sqlx::PgPool,
         content_type: &str,
         bytes: &[u8],
-    ) -> Result<String, String> {
+    ) -> Result<CardImageUpload, String> {
+        crate::thumbnail::check_image_size(bytes.len())?;
         let key = format!("cards/{}", random_key());
         let url = self.upload(&key, content_type, bytes).await?;
-        let thumb_url = self.make_and_upload_thumbnail(bytes, &url).await;
-        if let Err(e) = crate::db::record_thumbnail(pool, &url, &thumb_url).await {
-            log::warn!("storage: recording the thumbnail for {url} failed: {e}");
+        match self.make_and_upload_thumbnail(bytes.to_vec(), &url).await {
+            Thumb::Url(thumb_url) => {
+                if let Err(e) = crate::db::record_thumbnail(pool, &url, &thumb_url).await {
+                    log::warn!("storage: recording the thumbnail for {url} failed: {e}");
+                }
+                Ok(CardImageUpload {
+                    url,
+                    thumbnail_pending: false,
+                })
+            }
+            Thumb::Pending => Ok(CardImageUpload {
+                url,
+                thumbnail_pending: true,
+            }),
         }
-        Ok(url)
     }
 
     /// The thumbnail's URL, or `image_url` itself when the original should
-    /// be used as-is (already small, unsupported format, or undecodable).
-    pub(crate) async fn make_and_upload_thumbnail(&self, bytes: &[u8], image_url: &str) -> String {
-        let owned = bytes.to_vec();
-        let made = tokio::task::spawn_blocking(move || crate::thumbnail::make_thumbnail(&owned))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+    /// be used as-is (already small, unsupported format, or undecodable);
+    /// [`Thumb::Pending`] when no decode slot was free in time.
+    pub(crate) async fn make_and_upload_thumbnail(&self, bytes: Vec<u8>, image_url: &str) -> Thumb {
+        let made = self
+            .decode_gate
+            .run(move || crate::thumbnail::make_thumbnail(&bytes))
+            .await;
         match made {
             Ok(Some(jpeg)) => {
                 let key = format!("cards/{}", random_key());
                 match self.upload(&key, "image/jpeg", &jpeg).await {
-                    Ok(thumb_url) => thumb_url,
+                    Ok(thumb_url) => Thumb::Url(thumb_url),
                     Err(e) => {
                         log::warn!("storage: uploading the thumbnail for {image_url} failed: {e}");
-                        image_url.to_string()
+                        Thumb::Url(image_url.to_string())
                     }
                 }
             }
-            Ok(None) => image_url.to_string(),
+            Ok(None) => Thumb::Url(image_url.to_string()),
+            Err(crate::thumbnail::ThumbError::Busy { .. }) => Thumb::Pending,
             Err(e) => {
                 log::warn!("storage: no thumbnail for {image_url}: {e}");
-                image_url.to_string()
+                Thumb::Url(image_url.to_string())
             }
+        }
+    }
+
+    /// A storage pointed at `endpoint` (a test double), path-style.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        endpoint: &str,
+        decode_gate: std::sync::Arc<crate::thumbnail::DecodeGate>,
+    ) -> Self {
+        let client = Client::builder(endpoint)
+            .unwrap()
+            .region("auto")
+            .auth(Auth::Static(Credentials::new("k", "s").unwrap()))
+            .addressing_style(AddressingStyle::Path)
+            .build()
+            .unwrap();
+        Self {
+            client,
+            bucket: "b".to_string(),
+            public_base_url: endpoint.to_string(),
+            decode_gate,
         }
     }
 }
 
+/// What `upload_card_image` did.
+#[derive(Debug)]
+pub struct CardImageUpload {
+    /// The stored original's URL.
+    pub url: String,
+    /// True when the image was saved without a thumbnail because no decode
+    /// slot was free in time; the backfill makes it later.
+    pub thumbnail_pending: bool,
+}
+
+/// Result of trying to make a thumbnail.
+#[derive(Debug)]
+pub(crate) enum Thumb {
+    /// The thumbnail's URL, or the original's when it is fine as it is.
+    Url(String),
+    /// No decode slot in time; retry later.
+    Pending,
+}
+
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation)] // truncating noise bytes is the point
 mod tests {
     use super::Storage;
 
@@ -187,5 +246,106 @@ mod tests {
             .await
             .expect("upload should succeed");
         assert!(url.ends_with("/storage-test/smoke.txt"));
+    }
+
+    use crate::thumbnail::{DecodeGate, backfill_image};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn big_png() -> Vec<u8> {
+        let mut seed: u32 = 1;
+        let img = image::RgbImage::from_fn(1600, 1000, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(seed >> 8) as u8, (seed >> 16) as u8, (seed >> 24) as u8])
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    async fn puts(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_busy_decode_keeps_the_upload_tells_the_caller_and_the_backfill_makes_the_thumbnail()
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let gate = Arc::new(DecodeGate::new(1, Duration::from_millis(50)));
+        let storage = Storage::for_test(&server.uri(), gate.clone());
+        let pool = sqlx::PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
+
+        // Another decode holds the only slot.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                gate.run(move || {
+                    let _ = hold.recv();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        while gate.in_flight() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let png = big_png();
+        let uploaded = storage
+            .upload_card_image(&pool, "image/png", &png)
+            .await
+            .expect("the upload succeeds even though no decode slot was free");
+        assert!(uploaded.thumbnail_pending, "the caller is told");
+        assert!(uploaded.url.starts_with(&server.uri()));
+        assert_eq!(puts(&server).await, 1, "only the original was stored");
+
+        // Later, with a free slot, the backfill makes the thumbnail.
+        release.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(png))
+            .mount(&server)
+            .await;
+        let thumb_url = backfill_image(&storage, &reqwest::Client::new(), &uploaded.url)
+            .await
+            .unwrap();
+        assert_ne!(
+            thumb_url, uploaded.url,
+            "a real thumbnail, not the original"
+        );
+        assert_eq!(puts(&server).await, 2, "the thumbnail was stored");
+    }
+
+    #[tokio::test]
+    async fn the_backfill_leaves_an_image_for_later_when_no_slot_is_free() {
+        let server = MockServer::start().await;
+        let gate = Arc::new(DecodeGate::new(0, Duration::from_millis(20)));
+        let storage = Storage::for_test(&server.uri(), gate);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(big_png()))
+            .mount(&server)
+            .await;
+        let err = backfill_image(
+            &storage,
+            &reqwest::Client::new(),
+            &format!("{}/cards/x", server.uri()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no decode slot"), "{err}");
     }
 }

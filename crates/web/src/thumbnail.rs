@@ -10,6 +10,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader};
 use std::io::Cursor;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// Longest edge of a thumbnail, in pixels. Enough to look sharp when a
 /// card is shown at ~300-400 CSS pixels wide on a high-density screen.
@@ -23,9 +26,121 @@ const THUMB_QUALITY: u8 = 80;
 /// grow it).
 const SKIP_BELOW_BYTES: usize = 60_000;
 
-/// Refuse to decode anything claiming more pixels than this (a
-/// decompression bomb would otherwise exhaust the small machine's memory).
-const MAX_PIXELS: u64 = 20_000_000;
+/// Refuse to decode anything claiming more pixels than this. See the
+/// measurement in `examples/decode_memory.rs` (and the pull request's table)
+/// for what a decode at this size costs.
+pub const MAX_PIXELS: u64 = 16_000_000;
+
+/// Largest image upload accepted, in bytes. Audio and video keep the
+/// router's larger body limit; an image is refused above this.
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Decodes allowed at once, across all requests and the backfill.
+pub const DECODE_CONCURRENCY: usize = 1;
+
+/// How long a caller waits for a decode slot before giving up. One decode
+/// at the pixel cap takes well under a second (see the measurement), so a
+/// wait this long means the server is badly backed up; the upload is then
+/// kept without a thumbnail and the backfill retries.
+pub const DECODE_WAIT: Duration = Duration::from_secs(20);
+
+/// `Err` when an upload is over [`MAX_IMAGE_BYTES`].
+pub fn check_image_size(len: usize) -> Result<(), String> {
+    if len > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image is {len} bytes; the limit is {MAX_IMAGE_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
+/// Why a thumbnail was not made.
+#[derive(Debug)]
+pub enum ThumbError {
+    /// No decode slot came free within the wait. The image itself is fine;
+    /// a later backfill makes the thumbnail.
+    Busy { waited: Duration, in_flight: usize },
+    /// The bytes cannot be (or must not be) decoded.
+    Failed(String),
+}
+
+impl std::fmt::Display for ThumbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy { waited, in_flight } => write!(
+                f,
+                "no decode slot after {waited:?} ({in_flight} decodes in flight)"
+            ),
+            Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Limits how many blocking decodes run at once. The slot is owned by the
+/// blocking task itself, so it is released when the decode finishes, not
+/// when the caller stops waiting for it.
+pub struct DecodeGate {
+    slots: Arc<Semaphore>,
+    capacity: usize,
+    wait: Duration,
+}
+
+impl DecodeGate {
+    #[must_use]
+    pub fn new(capacity: usize, wait: Duration) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(capacity)),
+            capacity,
+            wait,
+        }
+    }
+
+    /// Decodes currently holding a slot.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.capacity - self.slots.available_permits()
+    }
+
+    /// Runs `work` on the blocking pool once a slot is free.
+    pub async fn run<T, F>(&self, work: F) -> Result<T, ThumbError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let acquired = tokio::time::timeout(self.wait, self.slots.clone().acquire_owned()).await;
+        let Ok(acquired) = acquired else {
+            let in_flight = self.in_flight();
+            log::warn!(
+                "thumbnail: no decode slot after {:?} ({in_flight} decodes in flight); \
+                 keeping the upload without a thumbnail, the backfill will retry",
+                self.wait
+            );
+            return Err(ThumbError::Busy {
+                waited: self.wait,
+                in_flight,
+            });
+        };
+        let permit = acquired.map_err(|e| ThumbError::Failed(e.to_string()))?;
+        // No await between acquiring and spawning: the permit moves into the
+        // blocking task, which drops it only when `work` returns.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|e| ThumbError::Failed(e.to_string()))?
+        .map_err(ThumbError::Failed)
+    }
+}
+
+static GATE: LazyLock<Arc<DecodeGate>> =
+    LazyLock::new(|| Arc::new(DecodeGate::new(DECODE_CONCURRENCY, DECODE_WAIT)));
+
+/// The process-wide decode gate shared by uploads and the backfill.
+#[must_use]
+pub fn shared_gate() -> Arc<DecodeGate> {
+    GATE.clone()
+}
 
 /// A JPEG thumbnail of `bytes` no larger than [`THUMB_MAX_DIM`] on its
 /// longest edge, or `Ok(None)` when the original should just be used: it's
@@ -102,8 +217,16 @@ pub struct BackfillSummary {
     pub remaining: i64,
 }
 
-/// Largest original the backfill will download.
-const MAX_DOWNLOAD_BYTES: usize = 15 * 1024 * 1024;
+/// Largest original the backfill will download: the upload cap, so every
+/// upload kept without a thumbnail can be retried.
+const MAX_DOWNLOAD_BYTES: usize = MAX_IMAGE_BYTES;
+
+fn check_download_len(len: usize) -> Result<(), String> {
+    if len > MAX_DOWNLOAD_BYTES {
+        return Err(format!("{len} bytes is over the limit"));
+    }
+    Ok(())
+}
 
 async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
     let response = client.get(url).send().await.map_err(|e| e.to_string())?;
@@ -111,10 +234,24 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String
         return Err(format!("status {}", response.status()));
     }
     let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_DOWNLOAD_BYTES {
-        return Err(format!("{} bytes is over the limit", bytes.len()));
-    }
+    check_download_len(bytes.len())?;
     Ok(bytes.to_vec())
+}
+
+/// One backfill step: downloads the original and makes (and stores) its
+/// thumbnail. Returns the thumbnail URL, or the image URL itself when the
+/// original is fine as it is. `Err` (no decode slot, download failed) leaves
+/// the image for a later batch.
+pub(crate) async fn backfill_image(
+    storage: &crate::storage::Storage,
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<String, String> {
+    let bytes = download(client, url).await?;
+    match storage.make_and_upload_thumbnail(bytes, url).await {
+        crate::storage::Thumb::Url(thumb_url) => Ok(thumb_url),
+        crate::storage::Thumb::Pending => Err("no decode slot free".to_string()),
+    }
 }
 
 /// Makes thumbnails for up to `limit` already-stored card images that don't
@@ -135,15 +272,14 @@ pub async fn backfill_thumbnails(
         .map_err(|e| e.to_string())?;
     let (mut processed, mut made, mut failed) = (0, 0, 0);
     for url in &urls {
-        let bytes = match download(&client, url).await {
-            Ok(bytes) => bytes,
+        let thumb_url = match backfill_image(storage, &client, url).await {
+            Ok(thumb_url) => thumb_url,
             Err(e) => {
-                log::warn!("thumbnail backfill: downloading {url} failed: {e}");
+                log::warn!("thumbnail backfill: {url} failed, will retry: {e}");
                 failed += 1;
                 continue;
             }
         };
-        let thumb_url = storage.make_and_upload_thumbnail(&bytes, url).await;
         if let Err(e) = crate::db::record_thumbnail(pool, url, &thumb_url).await {
             log::warn!("thumbnail backfill: recording {url} failed: {e}");
             failed += 1;
@@ -287,5 +423,108 @@ mod tests {
     fn a_truncated_image_is_an_error() {
         let png = noisy_png(900, 900);
         assert!(make_thumbnail(&png[..png.len() / 2]).is_err());
+    }
+
+    // --- bounds (ticket #104) ---
+
+    #[test]
+    fn an_image_over_the_pixel_cap_is_refused_before_decoding() {
+        // 4001x4001 = 16.008 MP, just over MAX_PIXELS; flat colour so the
+        // PNG is tiny and a decode would have been wasteful.
+        let img = ImageBuffer::from_pixel(4001, 4001, Rgb([9u8, 9, 9]));
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let err = make_thumbnail(&png).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn the_backfill_downloads_every_original_the_upload_cap_lets_through() {
+        assert!(check_download_len(MAX_IMAGE_BYTES).is_ok());
+        assert!(check_download_len(MAX_IMAGE_BYTES - 1).is_ok());
+        assert!(check_download_len(MAX_IMAGE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn the_byte_cap_refuses_an_oversized_upload() {
+        assert!(check_image_size(MAX_IMAGE_BYTES).is_ok());
+        assert!(check_image_size(MAX_IMAGE_BYTES + 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_decode_slot_is_held_until_the_blocking_decode_finishes() {
+        let gate = Arc::new(DecodeGate::new(1, Duration::from_millis(100)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                gate.run(move || {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(gate.in_flight(), 1);
+
+        // Cancel the caller mid-decode: the decode is still running, so the
+        // slot must still be taken.
+        first.abort();
+        let _ = first.await;
+        assert_eq!(gate.in_flight(), 1, "slot freed when only the caller left");
+        assert!(matches!(
+            gate.run(|| Ok(())).await,
+            Err(ThumbError::Busy { in_flight: 1, .. })
+        ));
+
+        // Once the decode itself finishes, the slot comes back.
+        release_tx.send(()).unwrap();
+        for _ in 0..100 {
+            if gate.in_flight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.in_flight(), 0);
+        assert!(gate.run(|| Ok(7)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn decodes_beyond_the_capacity_wait_and_time_out_as_busy() {
+        let gate = Arc::new(DecodeGate::new(2, Duration::from_millis(50)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let mut running = Vec::new();
+        for _ in 0..2 {
+            let (gate, rx) = (gate.clone(), release_rx.clone());
+            running.push(tokio::spawn(async move {
+                gate.run(move || {
+                    let _ = rx.lock().unwrap().recv();
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        while gate.in_flight() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let waited = std::time::Instant::now();
+        let err = gate.run(|| Ok(())).await.unwrap_err();
+        assert!(waited.elapsed() >= Duration::from_millis(50));
+        assert!(
+            matches!(err, ThumbError::Busy { in_flight: 2, waited } if waited == Duration::from_millis(50)),
+            "{err:?}"
+        );
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        for r in running {
+            r.await.unwrap().unwrap();
+        }
     }
 }
