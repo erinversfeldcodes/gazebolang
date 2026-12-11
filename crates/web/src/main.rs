@@ -95,6 +95,36 @@ async fn storage_check(
     }
 }
 
+/// Header on a card save's response when an uploaded image was kept but its
+/// thumbnail could not be made yet (no decode slot came free in time).
+#[cfg(feature = "ssr")]
+const THUMBNAIL_PENDING_HEADER: &str = "x-thumbnail-pending";
+
+/// What a media field upload produced.
+#[cfg(feature = "ssr")]
+struct UploadedMedia {
+    url: String,
+    /// The image was saved without a thumbnail; the backfill retries it.
+    thumbnail_pending: bool,
+}
+
+/// The redirect after a successful card save, carrying
+/// [`THUMBNAIL_PENDING_HEADER`] when an image was saved without a thumbnail.
+#[cfg(feature = "ssr")]
+fn redirect_noting_pending_thumbnail(path: &str, pending: bool) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let mut response = axum::response::Redirect::to(path).into_response();
+    if pending {
+        response.headers_mut().insert(
+            THUMBNAIL_PENDING_HEADER,
+            axum::http::HeaderValue::from_static(
+                "image saved without a thumbnail; a retry is pending",
+            ),
+        );
+    }
+    response
+}
+
 /// Uploads one `image`/`audio`/`video` multipart field to storage.
 /// Best-effort, same as before this was extracted: with no storage
 /// configured (e.g. local dev without the S3_* env vars set), an attached
@@ -105,7 +135,7 @@ async fn upload_media_field(
     state: &AppState,
     field: axum::extract::multipart::Field<'_>,
     kind: &str,
-) -> Result<Option<String>, (axum::http::StatusCode, String)> {
+) -> Result<Option<UploadedMedia>, (axum::http::StatusCode, String)> {
     let content_type = field.content_type().map(str::to_string);
     let data = field
         .bytes()
@@ -113,6 +143,10 @@ async fn upload_media_field(
         .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e.to_string()))?;
     if data.is_empty() {
         return Ok(None);
+    }
+    if kind == "image" {
+        web::thumbnail::check_image_size(data.len())
+            .map_err(|e| (axum::http::StatusCode::PAYLOAD_TOO_LARGE, e))?;
     }
     match (&state.storage, content_type) {
         (Some(storage), Some(content_type)) => {
@@ -123,13 +157,21 @@ async fn upload_media_field(
                     .await
             } else {
                 let key = format!("cards/{}", web::storage::random_key());
-                storage.upload(&key, &content_type, &data).await
+                storage.upload(&key, &content_type, &data).await.map(|url| {
+                    web::storage::CardImageUpload {
+                        url,
+                        thumbnail_pending: false,
+                    }
+                })
             };
-            let url = uploaded.map_err(|e| {
+            let uploaded = uploaded.map_err(|e| {
                 log::error!("card {kind} upload failed: {e}");
                 (axum::http::StatusCode::BAD_GATEWAY, e)
             })?;
-            Ok(Some(url))
+            Ok(Some(UploadedMedia {
+                url: uploaded.url,
+                thumbnail_pending: uploaded.thumbnail_pending,
+            }))
         }
         (None, _) => {
             log::warn!(
@@ -211,6 +253,7 @@ struct CardFormFields {
     card_type: String,
     two_way: bool,
     image_url: Option<String>,
+    thumbnail_pending: bool,
     audio_url: Option<String>,
     video_url: Option<String>,
     // `Some` only once validated by `youtube_embed_url` — an invalid
@@ -259,6 +302,7 @@ struct DictFormFields {
 /// attached (each independent and optional — a card can have any
 /// combination, including none), and the edit form's "remove" checkboxes.
 #[cfg(feature = "ssr")]
+#[allow(clippy::too_many_lines)]
 async fn parse_card_multipart(
     state: &AppState,
     multipart: &mut axum::extract::Multipart,
@@ -270,6 +314,7 @@ async fn parse_card_multipart(
         card_type: "image_to_target".to_string(),
         two_way: false,
         image_url: None,
+        thumbnail_pending: false,
         audio_url: None,
         video_url: None,
         youtube_url: None,
@@ -311,7 +356,11 @@ async fn parse_card_multipart(
             "remove_audio" => fields.remove_audio = true,
             "remove_video" => fields.remove_video = true,
             "remove_youtube" => fields.remove_youtube = true,
-            "image" => fields.image_url = upload_media_field(state, field, "image").await?,
+            "image" => {
+                let uploaded = upload_media_field(state, field, "image").await?;
+                fields.thumbnail_pending = uploaded.as_ref().is_some_and(|u| u.thumbnail_pending);
+                fields.image_url = uploaded.map(|u| u.url);
+            }
             // Set once a search result has been imported (see
             // cards::import_card_image) and carried into the form as a
             // hidden field placed after the "image" file input, so this
@@ -332,8 +381,16 @@ async fn parse_card_multipart(
                     fields.deck_ids.push(deck_id);
                 }
             }
-            "audio" => fields.audio_url = upload_media_field(state, field, "audio").await?,
-            "video" => fields.video_url = upload_media_field(state, field, "video").await?,
+            "audio" => {
+                fields.audio_url = upload_media_field(state, field, "audio")
+                    .await?
+                    .map(|u| u.url);
+            }
+            "video" => {
+                fields.video_url = upload_media_field(state, field, "video")
+                    .await?
+                    .map(|u| u.url);
+            }
             "youtube_url" => {
                 let raw = field.text().await.unwrap_or_default();
                 let trimmed = raw.trim();
@@ -424,6 +481,9 @@ fn error_redirect(path: &str, message: &str) -> axum::response::Redirect {
     ))
 }
 
+#[cfg(feature = "ssr")]
+use axum::response::IntoResponse as _;
+
 /// Plain multipart form POST, not a Leptos server function — file uploads
 /// need `multipart/form-data`, which is far simpler to handle as an
 /// ordinary Axum route (a classic full-page form submit) than to wire
@@ -436,16 +496,16 @@ async fn cards_new(
     axum::extract::State(state): axum::extract::State<AppState>,
     cookies: tower_cookies::Cookies,
     mut multipart: axum::extract::Multipart,
-) -> axum::response::Redirect {
+) -> axum::response::Response {
     let Some(user) = web::auth::current_user(&state.db_pool, &cookies).await else {
         // Can only happen bypassing the UI entirely — NewCardPage itself
         // already redirects here when signed out.
-        return axum::response::Redirect::to("/login");
+        return axum::response::Redirect::to("/login").into_response();
     };
 
     let fields = match parse_card_multipart(&state, &mut multipart).await {
         Ok(fields) => fields,
-        Err((_, message)) => return error_redirect("/new", &message),
+        Err((_, message)) => return error_redirect("/new", &message).into_response(),
     };
 
     let result = web::db::create_card(
@@ -466,7 +526,7 @@ async fn cards_new(
     .await;
     let card_id = match result {
         Ok(id) => id,
-        Err(e) => return error_redirect("/new", &e.to_string()),
+        Err(e) => return error_redirect("/new", &e.to_string()).into_response(),
     };
 
     // Only written if the user actually filled in at least one field,
@@ -519,7 +579,7 @@ async fn cards_new(
         }
     }
 
-    axum::response::Redirect::to("/")
+    redirect_noting_pending_thumbnail("/", fields.thumbnail_pending)
 }
 
 /// One parsed-and-ready-to-create entry from the bulk-add page — a target
@@ -552,7 +612,7 @@ struct BulkDraftFields {
 async fn parse_bulk_multipart(
     state: &AppState,
     multipart: &mut axum::extract::Multipart,
-) -> Result<Vec<BulkDraftFields>, (axum::http::StatusCode, String)> {
+) -> Result<(Vec<BulkDraftFields>, bool), (axum::http::StatusCode, String)> {
     let mut target_texts: std::collections::BTreeMap<usize, String> =
         std::collections::BTreeMap::new();
     let mut source_texts: std::collections::BTreeMap<usize, String> =
@@ -567,6 +627,7 @@ async fn parse_bulk_multipart(
         std::collections::BTreeMap::new();
     let mut youtube_urls: std::collections::BTreeMap<usize, String> =
         std::collections::BTreeMap::new();
+    let mut thumbnail_pending = false;
 
     while let Some(field) = multipart
         .next_field()
@@ -623,23 +684,31 @@ async fn parse_bulk_multipart(
             // a potential double-move across the image_/audio_/video_
             // branches, despite "image_"'s own strip_prefix having already
             // ruled the other two names out by this point).
-            if let Some(url) = upload_media_field(state, field, "image").await? {
+            if let Some(UploadedMedia {
+                url,
+                thumbnail_pending: pending,
+            }) = upload_media_field(state, field, "image").await?
+            {
+                thumbnail_pending |= pending;
                 image_urls.insert(idx, url);
             }
         } else if let Some(idx) = name.strip_prefix("audio_").and_then(|s| s.parse().ok()) {
-            if let Some(url) = upload_media_field(state, field, "audio").await? {
+            if let Some(UploadedMedia { url, .. }) =
+                upload_media_field(state, field, "audio").await?
+            {
                 audio_urls.insert(idx, url);
             }
         // Fine to collapse, unlike its two siblings above: as the last
         // branch in the chain, nothing after it also wants to move `field`.
         } else if let Some(idx) = name.strip_prefix("video_").and_then(|s| s.parse().ok())
-            && let Some(url) = upload_media_field(state, field, "video").await?
+            && let Some(UploadedMedia { url, .. }) =
+                upload_media_field(state, field, "video").await?
         {
             video_urls.insert(idx, url);
         }
     }
 
-    Ok(target_texts
+    let drafts = target_texts
         .into_iter()
         .filter_map(|(idx, target_text)| {
             let target_text = target_text.trim().to_string();
@@ -656,7 +725,8 @@ async fn parse_bulk_multipart(
                 youtube_url: youtube_urls.get(&idx).cloned(),
             })
         })
-        .collect())
+        .collect();
+    Ok((drafts, thumbnail_pending))
 }
 
 #[cfg(feature = "ssr")]
@@ -793,14 +863,14 @@ async fn cards_bulk(
     axum::extract::State(state): axum::extract::State<AppState>,
     cookies: tower_cookies::Cookies,
     mut multipart: axum::extract::Multipart,
-) -> axum::response::Redirect {
+) -> axum::response::Response {
     let Some(user) = web::auth::current_user(&state.db_pool, &cookies).await else {
-        return axum::response::Redirect::to("/login");
+        return axum::response::Redirect::to("/login").into_response();
     };
 
-    let drafts = match parse_bulk_multipart(&state, &mut multipart).await {
-        Ok(drafts) => drafts,
-        Err((_, message)) => return error_redirect("/bulk-add", &message),
+    let (drafts, thumbnail_pending) = match parse_bulk_multipart(&state, &mut multipart).await {
+        Ok(parsed) => parsed,
+        Err((_, message)) => return error_redirect("/bulk-add", &message).into_response(),
     };
 
     for draft in drafts {
@@ -821,11 +891,11 @@ async fn cards_bulk(
         )
         .await;
         if let Err(e) = result {
-            return error_redirect("/bulk-add", &e.to_string());
+            return error_redirect("/bulk-add", &e.to_string()).into_response();
         }
     }
 
-    axum::response::Redirect::to("/")
+    redirect_noting_pending_thumbnail("/", thumbnail_pending)
 }
 
 #[cfg(feature = "ssr")]
@@ -834,24 +904,24 @@ async fn cards_update(
     cookies: tower_cookies::Cookies,
     axum::extract::Path(card_id): axum::extract::Path<uuid::Uuid>,
     mut multipart: axum::extract::Multipart,
-) -> axum::response::Redirect {
+) -> axum::response::Response {
     if web::auth::current_user(&state.db_pool, &cookies)
         .await
         .is_none()
     {
-        return axum::response::Redirect::to("/login");
+        return axum::response::Redirect::to("/login").into_response();
     }
 
     let edit_page = format!("/cards/{card_id}");
     // EditCardPage's own fetch already renders "Card not found."/
     // "Error: ..." for either case — no need to repeat it via ?error=.
     let Ok(Some(existing)) = web::db::get_card(&state.db_pool, card_id).await else {
-        return axum::response::Redirect::to(&edit_page);
+        return axum::response::Redirect::to(&edit_page).into_response();
     };
 
     let fields = match parse_card_multipart(&state, &mut multipart).await {
         Ok(fields) => fields,
-        Err((_, message)) => return error_redirect(&edit_page, &message),
+        Err((_, message)) => return error_redirect(&edit_page, &message).into_response(),
     };
     // A new upload wins over a remove request (see CardFormFields); a
     // remove request wins over keeping the existing value; otherwise the
@@ -902,10 +972,10 @@ async fn cards_update(
     )
     .await;
     if let Err(e) = result {
-        return error_redirect(&edit_page, &e.to_string());
+        return error_redirect(&edit_page, &e.to_string()).into_response();
     }
 
-    axum::response::Redirect::to(&edit_page)
+    redirect_noting_pending_thumbnail(&edit_page, fields.thumbnail_pending)
 }
 
 /// Axum's default multipart body limit (2MB) comfortably fits an image
@@ -1238,5 +1308,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An `AppState` with no storage and a pool that never connects.
+    #[cfg(feature = "ssr")]
+    fn test_state() -> super::AppState {
+        super::AppState {
+            leptos_options: leptos::prelude::LeptosOptions::builder()
+                .output_name("web")
+                .build(),
+            db_pool: sqlx::PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap(),
+            email_sender: web::email::EmailSender::from_env(),
+            storage: None,
+            image_search: web::image_search::ImageSearch::from_env(),
+        }
+    }
+
+    /// POSTs one `image` part of `len` bytes to a router wrapping
+    /// `upload_media_field` with the production body limit, and returns the
+    /// status the upload path answers with.
+    #[cfg(feature = "ssr")]
+    async fn post_image(len: usize) -> axum::http::StatusCode {
+        use tower::ServiceExt as _;
+        async fn handler(
+            axum::extract::State(state): axum::extract::State<super::AppState>,
+            mut multipart: axum::extract::Multipart,
+        ) -> axum::http::StatusCode {
+            let field = multipart.next_field().await.unwrap().unwrap();
+            match super::upload_media_field(&state, field, "image").await {
+                Ok(_) => axum::http::StatusCode::OK,
+                Err((status, _)) => status,
+            }
+        }
+        let app = axum::Router::new()
+            .route("/", axum::routing::post(handler))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                super::MAX_UPLOAD_BYTES,
+            ))
+            .with_state(test_state());
+        let mut body = b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+        body.resize(body.len() + len, 7);
+        body.extend_from_slice(b"\r\n--B--\r\n");
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "multipart/form-data; boundary=B")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    #[cfg(feature = "ssr")]
+    #[tokio::test]
+    async fn the_upload_path_refuses_an_image_over_the_byte_cap_with_413() {
+        assert_eq!(
+            post_image(web::thumbnail::MAX_IMAGE_BYTES + 1).await,
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[cfg(feature = "ssr")]
+    #[tokio::test]
+    async fn the_upload_path_accepts_an_image_at_the_byte_cap() {
+        // No storage configured: dropped silently, as before, but not refused.
+        assert_eq!(
+            post_image(web::thumbnail::MAX_IMAGE_BYTES).await,
+            axum::http::StatusCode::OK
+        );
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    fn a_pending_thumbnail_is_announced_in_the_response_header() {
+        let pending = super::redirect_noting_pending_thumbnail("/", true);
+        let header = pending.headers().get(super::THUMBNAIL_PENDING_HEADER);
+        assert!(
+            header
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("without a thumbnail")
+        );
+        assert!(
+            super::redirect_noting_pending_thumbnail("/", false)
+                .headers()
+                .get(super::THUMBNAIL_PENDING_HEADER)
+                .is_none()
+        );
     }
 }
