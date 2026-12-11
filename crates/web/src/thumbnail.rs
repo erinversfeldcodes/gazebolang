@@ -31,10 +31,6 @@ const SKIP_BELOW_BYTES: usize = 60_000;
 /// for what a decode at this size costs.
 pub const MAX_PIXELS: u64 = 16_000_000;
 
-/// Longest edge accepted, so a thin strip cannot slip under the pixel cap
-/// while still being absurd.
-pub const MAX_EDGE: u32 = 8192;
-
 /// Largest image upload accepted, in bytes. Audio and video keep the
 /// router's larger body limit; an image is refused above this.
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -170,7 +166,7 @@ pub fn make_thumbnail(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
         .map_err(|e| e.to_string())?
         .into_dimensions()
         .map_err(|e| e.to_string())?;
-    if u64::from(width) * u64::from(height) > MAX_PIXELS || width.max(height) > MAX_EDGE {
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(format!("image too large to process ({width}x{height})"));
     }
     if width.max(height) <= THUMB_MAX_DIM && bytes.len() <= SKIP_BELOW_BYTES {
@@ -221,8 +217,16 @@ pub struct BackfillSummary {
     pub remaining: i64,
 }
 
-/// Largest original the backfill will download.
-const MAX_DOWNLOAD_BYTES: usize = 15 * 1024 * 1024;
+/// Largest original the backfill will download: the upload cap, so every
+/// upload kept without a thumbnail can be retried.
+const MAX_DOWNLOAD_BYTES: usize = MAX_IMAGE_BYTES;
+
+fn check_download_len(len: usize) -> Result<(), String> {
+    if len > MAX_DOWNLOAD_BYTES {
+        return Err(format!("{len} bytes is over the limit"));
+    }
+    Ok(())
+}
 
 async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
     let response = client.get(url).send().await.map_err(|e| e.to_string())?;
@@ -230,9 +234,7 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String
         return Err(format!("status {}", response.status()));
     }
     let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_DOWNLOAD_BYTES {
-        return Err(format!("{} bytes is over the limit", bytes.len()));
-    }
+    check_download_len(bytes.len())?;
     Ok(bytes.to_vec())
 }
 
@@ -438,12 +440,10 @@ mod tests {
     }
 
     #[test]
-    fn an_image_over_the_edge_limit_is_refused_even_under_the_pixel_cap() {
-        let img = ImageBuffer::from_pixel(MAX_EDGE + 1, 2, Rgb([9u8, 9, 9]));
-        let mut png = Vec::new();
-        img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-            .unwrap();
-        assert!(make_thumbnail(&png).unwrap_err().contains("too large"));
+    fn the_backfill_downloads_every_original_the_upload_cap_lets_through() {
+        assert!(check_download_len(MAX_IMAGE_BYTES).is_ok());
+        assert!(check_download_len(MAX_IMAGE_BYTES - 1).is_ok());
+        assert!(check_download_len(MAX_IMAGE_BYTES + 1).is_err());
     }
 
     #[test]

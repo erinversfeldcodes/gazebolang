@@ -69,16 +69,31 @@ fn encode(format: &str, width: u32, height: u32) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let [_, format, width, height, n] = args.as_slice() else {
-        eprintln!("usage: decode_memory <jpeg|png|webp> <WIDTH> <HEIGHT> <N>");
+    if args.len() < 5 || args.len() > 7 {
+        eprintln!("usage: decode_memory <jpeg|png|webp> <WIDTH> <HEIGHT> <N> [PAD_MIB [COPIES]]");
         std::process::exit(2);
-    };
+    }
+    let (format, width, height, n) = (&args[1], &args[2], &args[3], &args[4]);
+    // PAD_MIB: append zero bytes (decoders ignore trailing data) so the file
+    // is that size, to measure an upload at the byte cap.
+    let pad_mib: usize = args.get(5).map_or(0, |v| v.parse().unwrap());
+    // COPIES: extra whole-file buffers held while decoding, standing in for
+    // the upload path's multipart field bytes and `to_vec` copies.
+    let copies: usize = args.get(6).map_or(0, |v| v.parse().unwrap());
     let (width, height, n): (u32, u32, usize) = (
         width.parse().unwrap(),
         height.parse().unwrap(),
         n.parse().unwrap(),
     );
-    let bytes = Arc::new(encode(format, width, height));
+    let mut encoded = encode(format, width, height);
+    if pad_mib > 0 {
+        encoded.resize(pad_mib * 1_048_576, 0);
+    }
+    let bytes = Arc::new(encoded);
+    // Held for the whole run, per decode in flight, like the upload path's.
+    let held: Vec<Vec<Vec<u8>>> = (0..n)
+        .map(|_| (0..copies).map(|_| bytes.to_vec()).collect())
+        .collect();
     // Reset the peak so building the test image is not counted.
     std::fs::write("/proc/self/clear_refs", "5").expect("reset VmHWM");
     let baseline = status_kb("VmRSS:");
@@ -95,6 +110,7 @@ fn main() {
         })
         .collect();
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    drop(held);
     let elapsed_ms = started.elapsed().as_millis();
     let peak = status_kb("VmHWM:");
     let outcome = match &results[0] {
@@ -103,8 +119,8 @@ fn main() {
         Err(e) => format!("refused: {e}"),
     };
     println!(
-        "| {format} | {width}x{height} ({} MP) | {n} | {:.1} | {} | {} | {elapsed_ms} | {outcome} |",
-        u64::from(width) * u64::from(height) / 1_000_000,
+        "| {format} | {width}x{height} ({:.1} MP) | {n} | {copies} | {:.1} | {} | {} | {elapsed_ms} | {outcome} |",
+        f64::from(width) * f64::from(height) / 1e6,
         bytes.len() as f64 / 1_048_576.0,
         mb(baseline),
         mb(peak),
