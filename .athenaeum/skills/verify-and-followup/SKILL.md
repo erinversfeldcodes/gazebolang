@@ -25,6 +25,11 @@ The conventions in [the skills README](../README.md) apply.
      the wider verification before declaring the work done.
    - Run long commands in the background and read their output when they
      finish, so one slow gate does not hide the result of the others.
+   - To show a test under CPU load, run it as `heph load -- <command>`. The
+     helper bounds the load: it lasts at most 120 seconds, and 5 minutes in a
+     run, uses at most half the cores, and starts none on a machine that is
+     already loaded. Never write a loop or a background process to make load: a
+     load that is not bounded stops other people's runs.
 
 2. **Report with evidence, never assertion.** Cite the number and the gate:
    "412 tests, 0 failures", not "the tests pass". If something failed, quote
