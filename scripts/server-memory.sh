@@ -51,6 +51,7 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift 2 ;;
     --levers) MODE=levers; shift ;;
     --clean) MODE=clean; shift ;;
+    --purge) MODE=purge; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -64,9 +65,10 @@ clean() {
   $COMPOSE down -v >/dev/null 2>&1
 }
 
-if [ "$MODE" = clean ]; then
+if [ "$MODE" = clean ] || [ "$MODE" = purge ]; then
   clean
-  docker rmi gzmem/web:base 2>/dev/null
+  # --purge also removes the images this script tagged (gzmem/web:*).
+  [ "$MODE" = purge ] && docker images --format '{{.Repository}}:{{.Tag}}' | grep '^gzmem/web:' | xargs docker rmi 2>/dev/null
   exit 0
 fi
 
@@ -129,7 +131,10 @@ start_web() {
   docker rm -f $WEB >/dev/null 2>&1
   # --memory-swap equal to --memory: no swap, so a leak shows as an OOM kill
   # rather than being hidden by paging.
+  # --restart on-failure: an OOM kill restarts the container (as a Fly machine
+  # reboots), so the suite carries on and the restart count is recorded.
   docker run -d --name $WEB --network $NET --memory "$MEM" --memory-swap "$MEM" \
+    --restart on-failure:50 \
     -p "$WEB_PORT:8080" \
     -e DATABASE_URL=postgres://app:app@postgres:5432/app \
     -e S3_BUCKET=gazebo-cards -e S3_ENDPOINT=http://garage:3900 \
@@ -230,7 +235,7 @@ run_suite() {
   rm -f "$SCRATCH/suite-samples"
   ( while :; do
       s=$(snapshot)
-      [ -n "$s" ] && echo "$(field "$s" VmRSS) $(field "$s" MemAvailable) $(field "$s" cgcur)" >>"$SCRATCH/suite-samples"
+      [ -n "$s" ] && [ -n "$(field "$s" VmRSS)" ] && echo "$(field "$s" VmRSS) $(field "$s" MemAvailable) $(field "$s" cgcur)" >>"$SCRATCH/suite-samples"
       sleep 2
     done ) &
   SAMPLER=$!
@@ -280,7 +285,7 @@ run_one() {
     record "after e2e suite, $SUITE_WORKERS workers"
     if [ -s "$SCRATCH/suite-samples" ]; then
       sort -n "$SCRATCH/suite-samples" | tail -1 | awk -v l="$LABEL" '{printf "| %s | suite: highest VmRSS sampled (every 2s) | %.1f | | | | %.1f | | %.1f |\n", l, $1/1024, $3/1048576, $2/1024}' | tee -a "$RUN_ROWS"
-      sort -k2 -n "$SCRATCH/suite-samples" | head -1 | awk -v l="$LABEL" '{printf "| %s | suite: lowest MemAvailable sampled | %.1f | | | | %.1f | | %.1f |\n", l, $1/1024, $3/1048576, $2/1024}' | tee -a "$RUN_ROWS"
+      sort -k2 -n "$SCRATCH/suite-samples" | head -1 | awk -v l="$LABEL" '{printf "| %s | suite: lowest VM MemAvailable sampled | %.1f | | | | %.1f | | %.1f |\n", l, $1/1024, $3/1048576, $2/1024}' | tee -a "$RUN_ROWS"
     fi
   fi
   oom=$(docker inspect -f '{{.State.OOMKilled}} restarts={{.RestartCount}} running={{.State.Running}} exit={{.State.ExitCode}}' $WEB 2>/dev/null)
