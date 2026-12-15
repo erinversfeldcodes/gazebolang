@@ -51,6 +51,15 @@ COPY --from=builder /app/target/site /app/site
 ENV LEPTOS_SITE_ROOT=/app/site
 ENV LEPTOS_SITE_ADDR=0.0.0.0:8080
 
+# glibc raises its mmap threshold to the size of every large block it frees, up to 32 MiB. Each
+# Argon2 hash (login, signup) allocates about 19 MiB, so after the first, the next ones come from
+# the heap and are not returned: the server grew about 30 MB per burst of four auth requests and
+# the end-to-end suite peaked at 412 MB, OOM-killing a 512 MB machine. A fixed threshold keeps big
+# blocks in their own mappings, returned at once. Measured in the runtime image at 512 MB with
+# scripts/server-memory.sh: suite peak 412.7 MB and an OOM kill with the default, 46.4 MB and none
+# with this (ticket #108; #104).
+ENV MALLOC_MMAP_THRESHOLD_=131072
+
 USER app
 EXPOSE 8080
 CMD ["/app/web"]
