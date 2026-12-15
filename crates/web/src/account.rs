@@ -56,9 +56,11 @@ pub async fn create_invite(email: String) -> Result<(), ServerFnError> {
     .map_err(ServerFnError::new)
 }
 
-/// Mints the invite, then emails the link. A refused email does *not* undo
-/// the invite: the row stays redeemable, and the inviter is told (the error
-/// shows on the account page) so they can retry or pass the link on.
+/// Mints the invite, then emails the link. An invite exists only if its email was sent: when the
+/// send fails, the invite just minted is withdrawn again (by its own token, never by address, so an
+/// earlier invite to the same address stays) and the inviter is told that nothing was created. The
+/// alternative, keeping a redeemable invite whose link the inviter has to pass on by hand, was how
+/// this worked before and was changed on purpose (gazebolang #67): a failed email fails the creation.
 #[cfg(feature = "ssr")]
 async fn invite_and_email(
     pool: &sqlx::PgPool,
@@ -69,10 +71,21 @@ async fn invite_and_email(
 ) -> Result<(), String> {
     let token = crate::auth::create_invite(pool, inviter_id, email).await?;
     let link = format!("{base_url}/signup?token={token}");
-    sender
-        .send_invite(email, &link)
-        .await
-        .map_err(|e| format!("invite created, but the email failed to send: {e}"))
+    let Err(sent) = sender.send_invite(email, &link).await else {
+        return Ok(());
+    };
+    match crate::auth::withdraw_invite(pool, &token).await {
+        Ok(()) => Err(format!(
+            "the invite was not created: the email could not be sent: {sent}"
+        )),
+        Err(undo) => {
+            log::error!("invite for {email} could not be withdrawn after its email failed: {undo}");
+            Err(format!(
+                "the email could not be sent ({sent}) and the invite could not be withdrawn \
+                 ({undo}): it may still be redeemable"
+            ))
+        }
+    }
 }
 
 /// Creates a new account by redeeming an invite token. This is now the
@@ -267,8 +280,16 @@ mod tests {
             .id
     }
 
+    async fn invites_for(pool: &sqlx::PgPool, email: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM invites WHERE email = $1")
+            .bind(email)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_refused_email_reports_the_failure_but_keeps_the_invite(pool: sqlx::PgPool) {
+    async fn a_refused_email_fails_the_creation_and_leaves_no_invite(pool: sqlx::PgPool) {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(422))
@@ -279,16 +300,73 @@ mod tests {
 
         let err = invite_and_email(&pool, &sender, id, "friend@gazebo.test", "http://x")
             .await
-            .expect_err("a refused send must be reported to the inviter");
-        assert!(err.contains("email failed to send"), "{err}");
+            .expect_err("a refused send must fail the creation");
+        assert!(err.contains("invite was not created"), "{err}");
         assert!(err.contains("422"), "{err}");
 
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM invites WHERE email = $1")
-            .bind("friend@gazebo.test")
-            .fetch_one(&pool)
+        assert_eq!(
+            invites_for(&pool, "friend@gazebo.test").await,
+            0,
+            "an invite whose email was never sent must not stay redeemable"
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_sent_email_keeps_the_invite(pool: sqlx::PgPool) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "x"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let sender = EmailSender::test_resend(server.uri());
+        let id = inviter(&pool).await;
+
+        invite_and_email(&pool, &sender, id, "friend@gazebo.test", "http://x")
             .await
-            .unwrap();
-        assert_eq!(n, 1, "the invite stays redeemable");
+            .expect("a sent email is a created invite");
+        assert_eq!(invites_for(&pool, "friend@gazebo.test").await, 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_refused_email_does_not_withdraw_someone_elses_invite(pool: sqlx::PgPool) {
+        // Withdrawing is by the token this call minted, not by the address: an earlier invite to
+        // the same address stays.
+        let ok = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "x"})))
+            .mount(&ok)
+            .await;
+        let refused = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&refused)
+            .await;
+        let id = inviter(&pool).await;
+
+        invite_and_email(
+            &pool,
+            &EmailSender::test_resend(ok.uri()),
+            id,
+            "friend@gazebo.test",
+            "http://x",
+        )
+        .await
+        .unwrap();
+        invite_and_email(
+            &pool,
+            &EmailSender::test_resend(refused.uri()),
+            id,
+            "friend@gazebo.test",
+            "http://x",
+        )
+        .await
+        .expect_err("the second send is refused");
+        assert_eq!(
+            invites_for(&pool, "friend@gazebo.test").await,
+            1,
+            "the first invite stays"
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]

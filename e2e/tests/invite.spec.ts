@@ -20,9 +20,9 @@ test("creating an invite and signing up through it creates a working account", a
     await page.goto("/account");
     await page.getByLabel("Their email").fill(email);
     await page.getByRole("button", { name: "Send invite" }).click();
-    await expect(
-      page.getByText(/Invite sent\.|invite created, but the email failed to send/),
-    ).toBeVisible();
+    // example.com is never sent to, so the send always succeeds here. A refused send now fails the
+    // creation ("the invite was not created"), so it must not be accepted as a pass.
+    await expect(page.getByText("Invite sent.")).toBeVisible();
 
     const token = await fetchLatestInviteToken(email);
 
