@@ -440,6 +440,18 @@ pub async fn create_invite(pool: &PgPool, inviter_id: Uuid, email: &str) -> Resu
     Ok(token)
 }
 
+/// Withdraws an invite that was minted but whose email could not be sent, so that no redeemable
+/// invite exists that nobody was told about. It removes the row of this one token and only while
+/// it is unused: it never touches another invite to the same address.
+pub async fn withdraw_invite(pool: &PgPool, token: &str) -> Result<(), String> {
+    sqlx::query("DELETE FROM invites WHERE token = $1 AND used_at IS NULL")
+        .bind(token)
+        .execute(pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Creates a new account by redeeming an invite token and signs it in.
 /// Binds the new account to the invite's own stored email — never an
 /// arbitrary form field, since the whole point of an invite is that the
