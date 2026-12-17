@@ -19,6 +19,15 @@ updates:
     groups:
       docker:
         update-types: [minor, patch]
+  - package-ecosystem: docker
+    directory: /worker-image
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      docker-worker-image:
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
