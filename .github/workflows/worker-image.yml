@@ -1,0 +1,117 @@
+# Builds and publishes this repository's worker image, ghcr.io/erinversfeldcodes/heph-worker-gazebolang,
+# from worker-image/Dockerfile, for linux/amd64 and linux/arm64. Hephaestium publishes only the base
+# (ghcr.io/erinversfeldcodes/heph-worker); the manifest names this image as `[worker] image`.
+#
+# When it runs: when the Dockerfile, rust-toolchain.toml, .cargo/config.toml or the base version
+# changes on main, and by hand with the base version as an input. It never runs on a pull request,
+# so it gates nothing; the check that the Dockerfile's Rust is the toolchain's runs in ci.yml
+# (scripts/check-worker-image-toolchain.sh).
+#
+# The tag: <base-version>-r<run number>, for example 0.140.0-r7.
+#   - The base version is the release of heph-worker the image is built FROM: the input when run by
+#     hand, otherwise the one line in worker-image/BASE_VERSION. The executor accepts an image only
+#     when it carries the base's label (dev.hephaestium.worker-base, inherited from the base) with
+#     the same major.minor version as the release that runs it, so the tag says which base it is.
+#   - The revision is this workflow's run number, so every publish has a tag of its own, a manifest
+#     can name one exactly (`image = "ghcr.io/erinversfeldcodes/heph-worker-gazebolang:0.140.0-r7"`),
+#     and a toolchain change on the same base never overwrites the tag a manifest names. The job's
+#     summary prints the tag that was published.
+#
+# Secrets: none. The job's own GITHUB_TOKEN pushes, with packages: write for this repository, and the
+# package is tied to the repository by the org.opencontainers.image.source label in the Dockerfile.
+# The package must be public (Package settings, once, after the first publish) for a worker that is
+# not logged in to pull it.
+name: Worker image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - worker-image/Dockerfile
+      - worker-image/BASE_VERSION
+      - rust-toolchain.toml
+      - .cargo/config.toml
+  workflow_dispatch:
+    inputs:
+      base_version:
+        description: The heph-worker release to build on (for example 0.140.0); empty reads worker-image/BASE_VERSION
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# One publish at a time, and a newer one does not cancel one that is pushing.
+concurrency:
+  group: worker-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/erinversfeldcodes/heph-worker-gazebolang
+  BASE_IMAGE: ghcr.io/erinversfeldcodes/heph-worker
+
+jobs:
+  publish:
+    name: build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: The base version and the tag
+        id: tag
+        env:
+          INPUT_BASE_VERSION: ${{ inputs.base_version }}
+        run: |
+          base="${INPUT_BASE_VERSION:-$(tr -d '[:space:]' < worker-image/BASE_VERSION)}"
+          base="${base#v}"
+          case "$base" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::the base version '$base' is not a release like 0.140.0"; exit 1 ;;
+          esac
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "tag=${base}-r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The base must carry its label, or the image built on it would be refused by every executor.
+      - name: The base carries its label
+        env:
+          BASE: ${{ steps.tag.outputs.base }}
+        run: |
+          docker pull "$BASE_IMAGE:$BASE"
+          label=$(docker image inspect --format '{{ index .Config.Labels "dev.hephaestium.worker-base" }}' "$BASE_IMAGE:$BASE")
+          if [ -z "$label" ]; then
+            echo "::error::$BASE_IMAGE:$BASE has no dev.hephaestium.worker-base label"; exit 1
+          fi
+          echo "base label: $label"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: worker-image
+          file: worker-image/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            BASE_VERSION=${{ steps.tag.outputs.base }}
+          tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+          push: true
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Say what was published
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          {
+            echo "Published \`$IMAGE:$TAG\`. Name it in .athenaeum/manifest.toml:"
+            echo
+            echo '```toml'
+            echo '[worker]'
+            echo "image = \"$IMAGE:$TAG\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

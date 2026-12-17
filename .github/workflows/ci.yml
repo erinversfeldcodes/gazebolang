@@ -67,6 +67,11 @@ jobs:
           install -m 0755 "heph-${HEPH_VERSION}-linux-x86_64/heph" /usr/local/bin/heph
       - run: heph manifest check
       - run: heph sync --check
+      # The worker image installs the Rust of rust-toolchain.toml (worker-image/Dockerfile).
+      - name: The worker image's Rust is the toolchain's
+        run: |
+          sh scripts/test-check-worker-image-toolchain.sh
+          sh scripts/check-worker-image-toolchain.sh
       # Without --settings: the workflow token cannot read the security settings
       # or the rulesets, so a person with admin access checks those.
       - name: The files and workflows satisfy the baseline
