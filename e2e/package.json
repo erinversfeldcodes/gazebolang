@@ -6,7 +6,7 @@
     "test:ui": "playwright test --ui"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.0",
+    "@playwright/test": "^1.65.2",
     "pg": "^8.13.0"
   }
 }
