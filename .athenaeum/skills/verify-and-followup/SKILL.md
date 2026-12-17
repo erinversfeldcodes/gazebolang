@@ -39,13 +39,23 @@ The conventions in [the skills README](../README.md) apply.
    was not, and why.
 
 3. **Close the loop on what is left.** For every gap, weakened test or finding
-   that is larger than the change in hand:
-   - If it is inside this change's scope and small, fix it now and run the
-     verification again.
-   - If it is outside scope, open a follow-up ticket with how to reproduce it,
-     the root cause if you know it, and a proposed fix. If the gap is in test
-     coverage, say which behaviour is unprotected and by what kind of test it
-     should be. Name the new ticket in your report.
+   that is larger than the change in hand, apply one test: *does the ticket's
+   own done-when fail without it, and may an agent change it alone?*
+   - It fails without it, and it is mechanical and within the same component
+     (a package behind the one you were asked to move, a lockfile): fix it in
+     this change, run the verification again, and say in the description what
+     you added and why.
+   - It fails without it, but it crosses a boundary an agent may not change
+     alone (a resource limit, a security setting, deploy configuration, a
+     secret): change nothing there. Ask a question with a recommended answer
+     and the evidence, and say what you have not measured, so a likely cause is
+     not taken for the proven one.
+   - It does not fail without it: do not fix it, even if it is small and next to
+     your change. Propose it in `.heph-followups`: how to reproduce it, the cause
+     if you know it, and a proposed fix. If the gap is in test coverage, say
+     which behaviour is unprotected and by what kind of test. You cannot create
+     or label a ticket, and a label asked for has no effect. Name each proposal
+     in your report.
 
    A new discovery is a new ticket. It is not a larger version of this one.
 
