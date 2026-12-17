@@ -1,5 +1,12 @@
 schema_version = 0
 
+# The repository's own worker image (hephaestium #641, ADR 0090): built from worker-image/Dockerfile
+# and published by .github/workflows/worker-image.yml as <heph-worker release>-r<run number>. A run
+# for this repository uses it in place of the worker's own image, and ends blocked if its
+# `dev.hephaestium.worker-base` label is not of the executor's release line.
+[worker]
+image = "ghcr.io/erinversfeldcodes/heph-worker-gazebolang:0.139.0-r1"
+
 [components.domain]
 pack = "rust"
 root = "."
