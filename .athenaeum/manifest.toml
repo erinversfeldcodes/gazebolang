@@ -56,6 +56,16 @@ ci_check = "test"
 DATABASE_URL = "env"
 PIXABAY_API_KEY = "secret"
 
+# The wiki editor island (editor/) is built by `npm run build` into gitignored files, and CI builds
+# it inside its `E2E (local)` job. A change to editor/ matched no other gate, so a run pushed one
+# unverified (#94). This builds what CI builds, from the lockfile. The editor has no test script.
+[gates.editor]
+run = ["sh", "-c", "cd editor && npm ci && npm run build"]
+when_paths = ["editor/**"]
+timeout_seconds = 900
+# CI's `E2E (local)` job runs the same two commands before the specs.
+ci_check = "E2E (local)"
+
 # Assumes the app is already running: heph does not start services. Start it
 # first, as README.md describes for running the end-to-end specs locally
 # (`just db-up`, `just storage-init`, `just db-migrate`, `cargo leptos build`,
