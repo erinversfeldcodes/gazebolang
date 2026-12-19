@@ -10,7 +10,11 @@ import { test as base, expect } from "@playwright/test";
 // requiring every call site to remember a wrapper, is the only way to
 // actually close this for every test rather than just the ones that have
 // already been caught racing. `data-hydrated` is set by hydrate() for
-// exactly this reason.
+// exactly this reason. page.reload is the same kind of navigation, and is
+// patched the same way: settings.spec.ts filled and saved right after a
+// reload, the click fell through to a native POST (a 302, not a server
+// function's 2xx) and the spec timed out waiting for the response (see
+// FLAKES.md).
 export const test = base.extend({
   page: async ({ page }, use) => {
     // A wasm panic (e.g. a hydration mismatch) leaves the page server-
@@ -35,6 +39,12 @@ export const test = base.extend({
       await page.locator('body[data-hydrated="true"]').waitFor();
       return response;
     }) as typeof page.goto;
+    const originalReload = page.reload.bind(page);
+    page.reload = (async (options) => {
+      const response = await originalReload(options);
+      await page.locator('body[data-hydrated="true"]').waitFor();
+      return response;
+    }) as typeof page.reload;
     await use(page);
     expect(panics, "the app panicked in the browser during this test").toEqual([]);
   },
