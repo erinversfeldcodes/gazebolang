@@ -5,7 +5,7 @@ schema_version = 0
 # for this repository uses it in place of the worker's own image, and ends blocked if its
 # `dev.hephaestium.worker-base` label is not of the executor's release line.
 [worker]
-image = "ghcr.io/erinversfeldcodes/heph-worker-gazebolang:0.139.0-r1"
+image = "ghcr.io/erinversfeldcodes/heph-worker-gazebolang:0.140.0-r2"
 
 [components.domain]
 pack = "rust"
