@@ -106,3 +106,20 @@ After: **owed.** Not measured. Repeat the same commands over the first 68
 failure share here, with the cause of each red from `--log-failed`. The one
 post-change run so far (44501511299) passed, which shows nothing about an
 intermittent failure.
+
+## Explained
+
+**`settings.spec.ts:10` "daily new card limit setting persists across a reload"** (run
+50402816794, pull request 140, `gh api repos/<owner>/<repo>/actions/artifacts/17275565141/zip`
+for the traces). Failed on its first try and its retry, `page.waitForResponse` 30000ms at
+`settings.spec.ts:28`. Cause, shown by the trace's network log: the first Save posted
+`/api/set_daily_new_card_limit` (200); after `page.reload()` the spec filled and clicked Save about
+260 ms later, before hydration, and that click was a native form POST to the same path that got a
+302 and a `GET /settings?`, so no 2xx response ever arrived. The fixture waited for hydration after
+`goto` and not after `reload`. Fixed by waiting after `reload` in the fixture, which covers the five
+specs that reload (`hydration`, `image-search`, `perf`, `settings`, `wiki`). Not the preview
+machine's memory: that run's summary reported no reboot, no gap and no out-of-memory line.
+
+The signature (a submit that never leaves the form, no error rendered) is the one logged above for
+`invite:17`, `account:200` and `image-thumbnails:100`; whether their cause is the same race was not
+checked.
