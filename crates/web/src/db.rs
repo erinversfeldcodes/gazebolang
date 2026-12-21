@@ -3325,4 +3325,154 @@ mod tests {
             .unwrap();
         assert_eq!(daily_new_card_limit(&pool, user_id).await.unwrap(), None);
     }
+
+    async fn page_positions(pool: &PgPool, parent_id: Option<Uuid>) -> Vec<(Uuid, i32)> {
+        sqlx::query_as(
+            "SELECT id, position FROM pages WHERE parent_id IS NOT DISTINCT FROM $1 \
+             ORDER BY position, id",
+        )
+        .bind(parent_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn search_pages_finds_a_body_word_with_a_highlighted_snippet(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        let page_id = create_page(&pool, user_id, None, "Greetings", "greetings")
+            .await
+            .unwrap();
+        save_page_revision(
+            &pool,
+            page_id,
+            user_id,
+            "Greetings",
+            "{}",
+            "Say sawubona to a friend",
+        )
+        .await
+        .unwrap();
+
+        let hits = search_pages(&pool, "sawubona").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, page_id);
+        assert_eq!(hits[0].slug, "greetings");
+        assert!(
+            hits[0].snippet.contains("<b>sawubona</b>"),
+            "snippet was {:?}",
+            hits[0].snippet
+        );
+
+        assert!(search_pages(&pool, "absentword").await.unwrap().is_empty());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn reorder_page_before_and_after_a_sibling_renumbers_without_gaps(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        let a = create_page(&pool, user_id, None, "A", "a").await.unwrap();
+        let b = create_page(&pool, user_id, None, "B", "b").await.unwrap();
+        let c = create_page(&pool, user_id, None, "C", "c").await.unwrap();
+        let d = create_page(&pool, user_id, None, "D", "d").await.unwrap();
+
+        // Move D before B: A D B C
+        reorder_page(&pool, d, b, false).await.unwrap();
+        assert_eq!(
+            page_positions(&pool, None).await,
+            vec![(a, 0), (d, 1), (b, 2), (c, 3)]
+        );
+
+        // Move A after C: D B C A
+        reorder_page(&pool, a, c, true).await.unwrap();
+        assert_eq!(
+            page_positions(&pool, None).await,
+            vec![(d, 0), (b, 1), (c, 2), (a, 3)]
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn move_page_to_end_goes_after_target_children_and_leaves_old_siblings(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        let old_parent = create_page(&pool, user_id, None, "Old", "old")
+            .await
+            .unwrap();
+        let new_parent = create_page(&pool, user_id, None, "New", "new")
+            .await
+            .unwrap();
+        let x = create_page(&pool, user_id, Some(old_parent), "X", "x")
+            .await
+            .unwrap();
+        let moving = create_page(&pool, user_id, Some(old_parent), "M", "m")
+            .await
+            .unwrap();
+        let y = create_page(&pool, user_id, Some(old_parent), "Y", "y")
+            .await
+            .unwrap();
+        let n0 = create_page(&pool, user_id, Some(new_parent), "N0", "n0")
+            .await
+            .unwrap();
+        let n1 = create_page(&pool, user_id, Some(new_parent), "N1", "n1")
+            .await
+            .unwrap();
+
+        move_page_to_end(&pool, moving, Some(new_parent))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            page_positions(&pool, Some(new_parent)).await,
+            vec![(n0, 0), (n1, 1), (moving, 2)]
+        );
+        assert_eq!(
+            page_positions(&pool, Some(old_parent)).await,
+            vec![(x, 0), (y, 2)]
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn page_has_children_is_false_for_a_leaf_and_true_once_a_child_exists(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        let parent = create_page(&pool, user_id, None, "P", "p").await.unwrap();
+        assert!(!page_has_children(&pool, parent).await.unwrap());
+        create_page(&pool, user_id, Some(parent), "C", "c")
+            .await
+            .unwrap();
+        assert!(page_has_children(&pool, parent).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn previous_revision_markdown_is_none_first_then_the_earlier_text(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        let page_id = create_page(&pool, user_id, None, "P", "p").await.unwrap();
+        let first: Uuid = sqlx::query_scalar("SELECT current_revision_id FROM pages WHERE id = $1")
+            .bind(page_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let second = save_page_revision(&pool, page_id, user_id, "P", "{}", "second text")
+            .await
+            .unwrap();
+        let third = save_page_revision(&pool, page_id, user_id, "P", "{}", "third text")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            previous_revision_markdown(&pool, page_id, first)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            previous_revision_markdown(&pool, page_id, second)
+                .await
+                .unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(
+            previous_revision_markdown(&pool, page_id, third)
+                .await
+                .unwrap(),
+            Some("second text".to_string())
+        );
+    }
 }
