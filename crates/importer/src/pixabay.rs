@@ -123,3 +123,70 @@ fn fetch_image(url: &str, query: &str) -> Option<(Vec<u8>, String)> {
     }
     Some((bytes.to_vec(), content_type))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Serves one canned response from a local listener and returns the URL.
+    fn serve(status: &str, content_type: &str, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/img", listener.local_addr().unwrap());
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+        url
+    }
+
+    #[test]
+    fn fetch_image_returns_a_small_image() {
+        let url = serve("200 OK", "image/png", vec![1, 2, 3, 4]);
+        assert_eq!(
+            fetch_image(&url, "q"),
+            Some((vec![1, 2, 3, 4], "image/png".to_string()))
+        );
+    }
+
+    #[test]
+    fn fetch_image_refuses_a_non_image_content_type() {
+        let url = serve("200 OK", "text/html", b"<html></html>".to_vec());
+        assert_eq!(fetch_image(&url, "q"), None);
+    }
+
+    #[test]
+    fn fetch_image_refuses_a_non_success_status() {
+        let url = serve("500 Internal Server Error", "image/png", vec![1, 2, 3]);
+        assert_eq!(fetch_image(&url, "q"), None);
+    }
+
+    #[test]
+    fn fetch_image_refuses_a_body_over_the_limit() {
+        let url = serve("200 OK", "image/jpeg", vec![0; MAX_IMAGE_BYTES + 1]);
+        assert_eq!(fetch_image(&url, "q"), None);
+    }
+
+    #[test]
+    fn fetch_image_accepts_a_body_of_exactly_the_limit() {
+        let url = serve("200 OK", "image/jpeg", vec![0; MAX_IMAGE_BYTES]);
+        let got = fetch_image(&url, "q").expect("exactly the limit is accepted");
+        assert_eq!(got.0.len(), MAX_IMAGE_BYTES);
+        assert_eq!(got.1, "image/jpeg");
+    }
+}
