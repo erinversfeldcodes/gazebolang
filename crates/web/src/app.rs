@@ -4228,3 +4228,96 @@ mod media_fields_tests {
         assert!(unchanged == media_fields_for("sound_to_written"));
     }
 }
+
+#[cfg(test)]
+mod pure_helper_tests {
+    use super::*;
+
+    fn node(id: Uuid, parent_id: Option<Uuid>, title: &str) -> PageTreeNode {
+        PageTreeNode {
+            id,
+            parent_id,
+            slug: title.to_lowercase(),
+            title: title.to_string(),
+            position: 0,
+        }
+    }
+
+    fn ids(n: u128) -> Vec<Uuid> {
+        (1..=n).map(Uuid::from_u128).collect()
+    }
+
+    #[test]
+    fn link_type_helpers_agree_with_link_types() {
+        for (value, label, directional) in LINK_TYPES {
+            assert_eq!(link_type_label(value), *label);
+            assert_eq!(link_type_is_directional(value), *directional);
+        }
+    }
+
+    #[test]
+    fn link_type_helpers_handle_an_unknown_value() {
+        assert_eq!(link_type_label("no_such_type"), "Unknown");
+        assert!(!link_type_is_directional("no_such_type"));
+    }
+
+    #[test]
+    fn page_path_label_joins_a_three_level_chain() {
+        let i = ids(3);
+        let pages = [
+            node(i[2], Some(i[1]), "C"),
+            node(i[0], None, "A"),
+            node(i[1], Some(i[0]), "B"),
+        ];
+        assert_eq!(page_path_label(&pages, i[2]), "A › B › C");
+        assert_eq!(page_path_label(&pages, i[0]), "A");
+    }
+
+    #[test]
+    fn page_path_label_of_a_missing_id_is_empty() {
+        let i = ids(2);
+        let pages = [node(i[0], None, "A")];
+        assert_eq!(page_path_label(&pages, i[1]), "");
+        assert_eq!(page_path_label(&[], i[1]), "");
+    }
+
+    #[test]
+    fn page_path_label_stops_at_a_missing_parent() {
+        let i = ids(3);
+        let pages = [node(i[1], Some(i[2]), "B")];
+        assert_eq!(page_path_label(&pages, i[1]), "B");
+    }
+
+    #[test]
+    fn descendants_of_a_root_are_the_root_and_its_subtree_only() {
+        let i = ids(6);
+        // Listed child-before-parent so one pass is not enough.
+        let pages = [
+            node(i[3], Some(i[2]), "grandchild"),
+            node(i[2], Some(i[1]), "child"),
+            node(i[1], Some(i[0]), "child2"),
+            node(i[0], None, "root"),
+            node(i[4], None, "other root"),
+            node(i[5], Some(i[4]), "other child"),
+        ];
+        let got = page_and_descendant_ids(&pages, i[0]);
+        let want: std::collections::HashSet<Uuid> = [i[0], i[1], i[2], i[3]].into();
+        assert_eq!(got, want);
+        // A middle page excludes its ancestors.
+        let got = page_and_descendant_ids(&pages, i[2]);
+        let want: std::collections::HashSet<Uuid> = [i[2], i[3]].into();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn descendants_terminate_on_a_parent_loop() {
+        let i = ids(3);
+        let pages = [
+            node(i[0], Some(i[2]), "a"),
+            node(i[1], Some(i[0]), "b"),
+            node(i[2], Some(i[1]), "c"),
+        ];
+        let got = page_and_descendant_ids(&pages, i[0]);
+        assert_eq!(got.len(), 3);
+    }
+}
