@@ -1922,6 +1922,7 @@ fn CardLinksSection(
                 <input
                     type="search"
                     placeholder="Search cards to link…"
+                    aria-label="Search cards to link"
                     prop:value=move || search_query.get()
                     on:input=move |ev| search_query.set(event_target_value(&ev))
                 />
@@ -2510,6 +2511,7 @@ fn wiki_tree_level(
                                                 <input
                                                     type="text"
                                                     placeholder="Page title"
+                                                    aria-label="Page title"
                                                     required
                                                     prop:value=move || new_child_title.get()
                                                     on:input=move |ev| {
@@ -2675,6 +2677,7 @@ fn wiki_sidebar(
                     type="search"
                     class="wiki-search-input"
                     placeholder="Search pages…"
+                    aria-label="Search pages"
                     prop:value=move || search_query.get()
                     on:input=move |ev| search_query.set(event_target_value(&ev))
                 />
