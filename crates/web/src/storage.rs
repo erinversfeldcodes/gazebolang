@@ -169,7 +169,7 @@ impl Storage {
 
 #[cfg(test)]
 mod tests {
-    use super::Storage;
+    use super::{Storage, random_key};
 
     // Exercises whatever S3-compatible service S3_* points at (local Garage
     // via `just db-up && just storage-init`, or unset — in which case
@@ -187,5 +187,25 @@ mod tests {
             .await
             .expect("upload should succeed");
         assert!(url.ends_with("/storage-test/smoke.txt"));
+    }
+
+    #[test]
+    fn random_key_is_32_characters() {
+        assert_eq!(random_key().len(), 32);
+    }
+
+    #[test]
+    fn random_key_is_lowercase_hex() {
+        let key = random_key();
+        assert!(
+            key.chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "not lowercase hex: {key}"
+        );
+    }
+
+    #[test]
+    fn random_key_differs_between_calls() {
+        assert_ne!(random_key(), random_key());
     }
 }
