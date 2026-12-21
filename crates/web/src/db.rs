@@ -3171,4 +3171,158 @@ mod tests {
             .unwrap();
         assert_eq!(urls, Vec::<String>::new());
     }
+
+    fn tags(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn populate_deck_by_tag_adds_only_tagged_cards_and_is_idempotent(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        let tagged_a = create_card(&pool, user_id, card_with_text("a"), &tags(&["fruit"]))
+            .await
+            .unwrap();
+        let tagged_b = create_card(
+            &pool,
+            user_id,
+            card_with_text("b"),
+            &tags(&["fruit", "red"]),
+        )
+        .await
+        .unwrap();
+        create_card(&pool, user_id, card_with_text("c"), &tags(&["animal"]))
+            .await
+            .unwrap();
+        create_card(&pool, user_id, card_with_text("d"), &[])
+            .await
+            .unwrap();
+        let deck_id = create_deck(&pool, user_id, "Fruit").await.unwrap();
+
+        populate_deck_by_tag(&pool, deck_id, "fruit").await.unwrap();
+        let mut ids: Vec<Uuid> = list_cards(&pool, None, Some(deck_id), 100, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        ids.sort();
+        let mut expected = vec![tagged_a, tagged_b];
+        expected.sort();
+        assert_eq!(ids, expected);
+
+        // A second call adds nothing.
+        populate_deck_by_tag(&pool, deck_id, "fruit").await.unwrap();
+        assert_eq!(count_cards(&pool, None, Some(deck_id)).await.unwrap(), 2);
+
+        // An unknown tag adds nothing.
+        populate_deck_by_tag(&pool, deck_id, "missing")
+            .await
+            .unwrap();
+        assert_eq!(count_cards(&pool, None, Some(deck_id)).await.unwrap(), 2);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn card_deck_ids_returns_the_decks_of_a_card_or_none(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        let card_id = create_card(&pool, user_id, card_with_text("a"), &[])
+            .await
+            .unwrap();
+        // create_card puts the card in the Default deck.
+        let default_ids = card_deck_ids(&pool, card_id).await.unwrap();
+        assert_eq!(default_ids.len(), 1);
+
+        let deck_id = create_deck(&pool, user_id, "Extra").await.unwrap();
+        add_card_to_deck(&pool, deck_id, card_id).await.unwrap();
+        let mut got = card_deck_ids(&pool, card_id).await.unwrap();
+        got.sort();
+        let mut expected = vec![default_ids[0], deck_id];
+        expected.sort();
+        assert_eq!(got, expected);
+
+        remove_card_from_deck(&pool, default_ids[0], card_id)
+            .await
+            .unwrap();
+        remove_card_from_deck(&pool, deck_id, card_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            card_deck_ids(&pool, card_id).await.unwrap(),
+            Vec::<Uuid>::new()
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn count_cards_agrees_with_list_cards_for_every_filter(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        create_card(&pool, user_id, card_with_text("a"), &tags(&["x"]))
+            .await
+            .unwrap();
+        let b = create_card(&pool, user_id, card_with_text("b"), &tags(&["x", "y"]))
+            .await
+            .unwrap();
+        create_card(&pool, user_id, card_with_text("c"), &tags(&["y"]))
+            .await
+            .unwrap();
+        create_card(&pool, user_id, card_with_text("d"), &[])
+            .await
+            .unwrap();
+        let deck_id = create_deck(&pool, user_id, "Pick").await.unwrap();
+        add_card_to_deck(&pool, deck_id, b).await.unwrap();
+        populate_deck_by_tag(&pool, deck_id, "y").await.unwrap();
+
+        let filters: [(Option<&str>, Option<Uuid>, i64); 5] = [
+            (None, None, 4),
+            (Some("x"), None, 2),
+            (Some("nope"), None, 0),
+            (None, Some(deck_id), 2),
+            (Some("x"), Some(deck_id), 1),
+        ];
+        for (tag, deck, expected) in filters {
+            let listed =
+                i64::try_from(list_cards(&pool, tag, deck, 100, 0).await.unwrap().len()).unwrap();
+            let counted = count_cards(&pool, tag, deck).await.unwrap();
+            assert_eq!(counted, listed, "count vs list for {tag:?} {deck:?}");
+            assert_eq!(counted, expected, "count for {tag:?} {deck:?}");
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn list_tags_returns_each_tag_once_sorted(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        assert_eq!(list_tags(&pool).await.unwrap(), Vec::<String>::new());
+        create_card(
+            &pool,
+            user_id,
+            card_with_text("a"),
+            &tags(&["pear", "apple"]),
+        )
+        .await
+        .unwrap();
+        create_card(&pool, user_id, card_with_text("b"), &tags(&["pear", "fig"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            list_tags(&pool).await.unwrap(),
+            tags(&["apple", "fig", "pear"])
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn daily_new_card_limit_defaults_to_20_then_follows_set(pool: PgPool) {
+        let user_id = test_user(&pool).await;
+        // The column defaults to 20 (migration 20261027090000); `None` only
+        // appears once a user explicitly sets "no limit".
+        assert_eq!(
+            daily_new_card_limit(&pool, user_id).await.unwrap(),
+            Some(20)
+        );
+        set_daily_new_card_limit(&pool, user_id, Some(7))
+            .await
+            .unwrap();
+        assert_eq!(daily_new_card_limit(&pool, user_id).await.unwrap(), Some(7));
+        set_daily_new_card_limit(&pool, user_id, None)
+            .await
+            .unwrap();
+        assert_eq!(daily_new_card_limit(&pool, user_id).await.unwrap(), None);
+    }
 }
