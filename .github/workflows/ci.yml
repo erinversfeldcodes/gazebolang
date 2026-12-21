@@ -72,6 +72,11 @@ jobs:
         run: |
           sh scripts/test-check-worker-image-toolchain.sh
           sh scripts/check-worker-image-toolchain.sh
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: The dictionary import script's unit tests pass
+        run: npm --prefix scripts test
       # Without --settings: the workflow token cannot read the security settings
       # or the rulesets, so a person with admin access checks those.
       - name: The files and workflows satisfy the baseline
