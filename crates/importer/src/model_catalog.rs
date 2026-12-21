@@ -29,3 +29,31 @@ pub const DECOMPOSE_MODEL: ModelSpec = ModelSpec {
     file: "gpt-oss-20b-MXFP4.gguf",
     sha256: "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_spec_has_a_valid_digest_and_gguf_file() {
+        for (name, spec) in [
+            ("SEGMENT_MODEL", &SEGMENT_MODEL),
+            ("SEGMENT_MMPROJ", &SEGMENT_MMPROJ),
+            ("DECOMPOSE_MODEL", &DECOMPOSE_MODEL),
+        ] {
+            assert_eq!(spec.sha256.len(), 64, "{name}: sha256 length");
+            assert!(
+                spec.sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{name}: sha256 is not lowercase hex"
+            );
+            assert!(
+                std::path::Path::new(spec.file)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")),
+                "{name}: file not .gguf"
+            );
+        }
+    }
+}

@@ -98,3 +98,18 @@ fn to_hex(bytes: &[u8]) -> String {
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::to_hex;
+
+    #[test]
+    fn to_hex_pads_each_byte() {
+        assert_eq!(to_hex(&[0x00, 0xff, 0x0a]), "00ff0a");
+    }
+
+    #[test]
+    fn to_hex_of_empty_is_empty() {
+        assert_eq!(to_hex(&[]), "");
+    }
+}
