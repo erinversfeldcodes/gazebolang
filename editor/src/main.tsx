@@ -261,6 +261,7 @@ function FootnoteRefView({
         <span className="wiki-footnote-popover">
           <textarea
             ref={textareaRef}
+            aria-label="Footnote text"
             placeholder="Footnote text"
             value={text}
             onChange={(ev) => setText(ev.target.value)}
@@ -1223,6 +1224,8 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
         <button
           type="button"
           title="Insert — image, video, audio, file, emoji"
+          aria-label="Insert — image, video, audio, file, emoji"
+          aria-expanded={insertOpen}
           className="wiki-toolbar-btn wiki-toolbar-btn-insert"
           onMouseDown={(ev) => {
             ev.preventDefault();
@@ -1284,6 +1287,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
           (would need a selection-change subscription) but every selection
           here reliably fires and applies. */}
       <select
+        aria-label="Block type"
         className="wiki-toolbar-blocktype"
         defaultValue="paragraph"
         onMouseDown={(ev) => ev.stopPropagation()}
@@ -1314,6 +1318,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
           key={style}
           type="button"
           title={title}
+          aria-label={title}
           className={activeStyles[style] ? "wiki-toolbar-btn active" : "wiki-toolbar-btn"}
           aria-pressed={Boolean(activeStyles[style])}
           onMouseDown={(ev) => {
@@ -1329,6 +1334,8 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
         <button
           type="button"
           title="Text color"
+          aria-label="Text color"
+          aria-expanded={textColorOpen}
           className="wiki-toolbar-btn"
           onMouseDown={(ev) => {
             ev.preventDefault();
@@ -1343,6 +1350,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
               type="button"
               className="wiki-color-swatch wiki-color-swatch-default"
               title="Default"
+              aria-label="Default"
               onMouseDown={(ev) => {
                 ev.preventDefault();
                 setTextColor("default");
@@ -1355,6 +1363,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
                 type="button"
                 className="wiki-color-swatch"
                 title={name}
+                aria-label={name}
                 style={{ backgroundColor: COLORS_DEFAULT[name].text }}
                 onMouseDown={(ev) => {
                   ev.preventDefault();
@@ -1370,6 +1379,8 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
         <button
           type="button"
           title="Highlight color"
+          aria-label="Highlight color"
+          aria-expanded={highlightOpen}
           className="wiki-toolbar-btn"
           onMouseDown={(ev) => {
             ev.preventDefault();
@@ -1384,6 +1395,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
               type="button"
               className="wiki-color-swatch wiki-color-swatch-default"
               title="None"
+              aria-label="None"
               onMouseDown={(ev) => {
                 ev.preventDefault();
                 setHighlightColor("default");
@@ -1396,6 +1408,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
                 type="button"
                 className="wiki-color-swatch"
                 title={name}
+                aria-label={name}
                 style={{ backgroundColor: COLORS_DEFAULT[name].background }}
                 onMouseDown={(ev) => {
                   ev.preventDefault();
@@ -1413,6 +1426,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
           key={alignment}
           type="button"
           title={title}
+          aria-label={title}
           className="wiki-toolbar-btn"
           onMouseDown={(ev) => {
             ev.preventDefault();
@@ -1441,6 +1455,12 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
               ? "Columns"
               : "Columns — select some text or blocks first"
           }
+          aria-label={
+            hasColumnSelection || enclosingColumnList
+              ? "Columns"
+              : "Columns — select some text or blocks first"
+          }
+          aria-expanded={columnsOpen}
           className="wiki-toolbar-btn"
           disabled={!hasColumnSelection && !enclosingColumnList}
           onMouseDown={(ev) => {
@@ -1498,6 +1518,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
           key={key}
           type="button"
           title={title}
+          aria-label={title}
           className="wiki-toolbar-btn"
           onMouseDown={(ev) => {
             ev.preventDefault();
@@ -1510,6 +1531,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
       <button
         type="button"
         title="Clear formatting"
+        aria-label="Clear formatting"
         className="wiki-toolbar-btn"
         onMouseDown={(ev) => {
           ev.preventDefault();
@@ -1527,6 +1549,8 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
         <button
           type="button"
           title="Link"
+          aria-label="Link"
+          aria-expanded={linkOpen}
           className="wiki-toolbar-btn"
           onMouseDown={(ev) => {
             ev.preventDefault();
@@ -1542,6 +1566,7 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
           <span className="wiki-toolbar-link-popover">
             <input
               type="text"
+              aria-label="Link address"
               placeholder="https://…"
               autoFocus
               value={linkUrl}
@@ -1573,6 +1598,8 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
         <button
           type="button"
           title="Table"
+          aria-label="Table"
+          aria-expanded={tableOpen}
           className="wiki-toolbar-btn"
           onMouseDown={(ev) => {
             ev.preventDefault();
@@ -1624,6 +1651,11 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
             ? `Merge cells (${tableCellAction.mergeDirection})`
             : "Merge cells — select more than one cell first"
         }
+        aria-label={
+          tableCellAction?.mergeDirection
+            ? `Merge cells (${tableCellAction.mergeDirection})`
+            : "Merge cells — select more than one cell first"
+        }
         className="wiki-toolbar-btn"
         disabled={!tableCellAction?.mergeDirection}
         onMouseDown={(ev) => {
@@ -1636,6 +1668,11 @@ function Toolbar({ editor }: { editor: WikiBlockNoteEditor }) {
       <button
         type="button"
         title={
+          tableCellAction?.canSplit
+            ? "Split cell"
+            : "Split cell — place the cursor in a merged cell first"
+        }
+        aria-label={
           tableCellAction?.canSplit
             ? "Split cell"
             : "Split cell — place the cursor in a merged cell first"
@@ -1818,6 +1855,7 @@ function WikiEditorApp({
               type="button"
               className="wiki-editor-import-button"
               title="Import a markdown file"
+              aria-label="Import a markdown file"
               onMouseDown={(ev) => ev.preventDefault()}
               onClick={() => fileInputRef.current?.click()}
             >
@@ -1828,6 +1866,7 @@ function WikiEditorApp({
           <input
             ref={fileInputRef}
             type="file"
+            aria-label="Import Markdown file"
             accept=".md,text/markdown"
             style={{ display: "none" }}
             onChange={(ev) => {
