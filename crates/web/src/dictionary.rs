@@ -63,17 +63,19 @@ async fn require_user() -> Result<crate::auth::UserRow, ServerFnError> {
         .map_err(ServerFnError::new)
 }
 
+/// Trims `s`, mapping a blank result to `None`.
 #[cfg(feature = "ssr")]
-fn non_empty_trimmed(s: &str) -> Option<String> {
+#[must_use]
+pub fn non_empty_trimmed(s: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// Same comma-separated free-text idiom `main.rs::parse_tags` already uses
-/// for card tags — can't reuse that fn directly, since it's private to the
-/// `web` binary and this is part of the `web` library.
+/// Splits a comma-separated free-text field, trimming each item and
+/// dropping empties. Shared by the `web` library and binary.
 #[cfg(feature = "ssr")]
-fn parse_comma_list(raw: &str) -> Vec<String> {
+#[must_use]
+pub fn parse_comma_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())

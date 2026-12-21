@@ -367,25 +367,6 @@ async fn parse_card_multipart(
     Ok(fields)
 }
 
-#[cfg(feature = "ssr")]
-fn parse_tags(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// Trims `s`, mapping a blank result to `None` — the same blank-to-`None`
-/// rule `dictionary::save_word_definition` applies to each of its own
-/// optional fields, shared here rather than duplicated a third time (it
-/// used to be nested inside `importer_save_word_definition` alone; now
-/// `cards_new` needs it too).
-#[cfg(feature = "ssr")]
-fn non_empty_trimmed(s: &str) -> Option<String> {
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
 /// Percent-encodes `s` for safe embedding as one query-string value in a
 /// `Location` redirect header — just enough for a round trip through
 /// `leptos_router`'s `use_query_map()` on the other end (which decodes it
@@ -461,7 +442,7 @@ async fn cards_new(
             source_text: &fields.source_text,
             two_way: fields.two_way,
         },
-        &parse_tags(&fields.tags_raw),
+        &web::dictionary::parse_comma_list(&fields.tags_raw),
     )
     .await;
     let card_id = match result {
@@ -483,17 +464,18 @@ async fn cards_new(
         || !dict.example_target.trim().is_empty()
         || !dict.linked_words_raw.trim().is_empty();
     if has_dict_details {
-        let examples = non_empty_trimmed(&dict.example_target)
-            .map_or_default(|t| vec![(t, non_empty_trimmed(&dict.example_gloss))]);
-        let linked = parse_tags(&dict.linked_words_raw);
+        let examples = web::dictionary::non_empty_trimmed(&dict.example_target)
+            .map_or_default(|t| vec![(t, web::dictionary::non_empty_trimmed(&dict.example_gloss))]);
+        let linked = web::dictionary::parse_comma_list(&dict.linked_words_raw);
         if let Err(e) = web::db::upsert_word_definition(
             &state.db_pool,
             &fields.target_text,
             user.id,
             web::db::WordFields {
-                part_of_speech: non_empty_trimmed(&dict.part_of_speech).as_deref(),
-                notes: non_empty_trimmed(&dict.notes).as_deref(),
-                english_translation: non_empty_trimmed(&dict.english_translation).as_deref(),
+                part_of_speech: web::dictionary::non_empty_trimmed(&dict.part_of_speech).as_deref(),
+                notes: web::dictionary::non_empty_trimmed(&dict.notes).as_deref(),
+                english_translation: web::dictionary::non_empty_trimmed(&dict.english_translation)
+                    .as_deref(),
             },
             &examples,
             &linked,
@@ -713,9 +695,8 @@ struct ImporterSaveWordDefinitionForm {
 /// `dictionary::save_word_definition` — see that fn's own doc comment
 /// for why. Field-level behavior (trimming, blank-to-`None`, the
 /// comma-separated linked-words list) mirrors the server-fn version
-/// exactly, via this file's own `non_empty_trimmed`/`parse_tags` — kept
-/// as local equivalents rather than shared across the bin/lib boundary
-/// with `dictionary::non_empty_trimmed`/`parse_comma_list`.
+/// exactly, via `web::dictionary::non_empty_trimmed` and
+/// `web::dictionary::parse_comma_list`.
 #[cfg(feature = "ssr")]
 async fn importer_save_word_definition(
     axum::extract::State(state): axum::extract::State<AppState>,
@@ -735,18 +716,24 @@ async fn importer_save_word_definition(
         )
             .into_response();
     }
-    let examples = non_empty_trimmed(&form.example_target_sentence)
-        .map_or_default(|t| vec![(t, non_empty_trimmed(&form.example_gloss_sentence))]);
-    let linked = parse_tags(&form.linked_words_raw);
+    let examples = web::dictionary::non_empty_trimmed(&form.example_target_sentence)
+        .map_or_default(|t| {
+            vec![(
+                t,
+                web::dictionary::non_empty_trimmed(&form.example_gloss_sentence),
+            )]
+        });
+    let linked = web::dictionary::parse_comma_list(&form.linked_words_raw);
 
     let result = web::db::upsert_word_definition(
         &state.db_pool,
         target_text,
         user.id,
         web::db::WordFields {
-            part_of_speech: non_empty_trimmed(&form.part_of_speech).as_deref(),
-            notes: non_empty_trimmed(&form.notes).as_deref(),
-            english_translation: non_empty_trimmed(&form.english_translation).as_deref(),
+            part_of_speech: web::dictionary::non_empty_trimmed(&form.part_of_speech).as_deref(),
+            notes: web::dictionary::non_empty_trimmed(&form.notes).as_deref(),
+            english_translation: web::dictionary::non_empty_trimmed(&form.english_translation)
+                .as_deref(),
         },
         &examples,
         &linked,
@@ -898,7 +885,7 @@ async fn cards_update(
             source_text: &fields.source_text,
             two_way: fields.two_way,
         },
-        &parse_tags(&fields.tags_raw),
+        &web::dictionary::parse_comma_list(&fields.tags_raw),
     )
     .await;
     if let Err(e) = result {
