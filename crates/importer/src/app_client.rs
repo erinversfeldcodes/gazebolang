@@ -6,7 +6,7 @@
 //! auto-generate their wire path at build time, and that path isn't
 //! even stable across build platforms for the same source (macOS and
 //! Linux builds produced different hashes), making them unusable as a
-//! fixed target here. `create_cards` insteadnposts straight to
+//! fixed target here. `create_cards` instead posts straight to
 //! `/cards/bulk`, the same plain route the app's own bulk-add form
 //! already submits to.
 use crate::decompose::Card;
@@ -217,5 +217,122 @@ impl AppClient {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Serves one canned response per connection, in order, and sends each
+    /// request's header block back over the returned channel.
+    fn stub(responses: Vec<String>) -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_millis(300)))
+                    .unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read the headers, then drain the body until the client
+                // goes quiet, so closing never resets the connection.
+                loop {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let head = head.split("\r\n\r\n").next().unwrap_or("").to_string();
+                tx.send(head).unwrap();
+                conn.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (url, rx)
+    }
+
+    fn response(status: &str, headers: &[&str], body: &str) -> String {
+        let headers = headers
+            .iter()
+            .fold(String::new(), |acc, h| acc + h + "\r\n");
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn card() -> Card {
+        Card {
+            target_text: "hola".to_string(),
+            ..Card::default()
+        }
+    }
+
+    fn logged_in(responses: &mut Vec<String>) {
+        responses.insert(
+            0,
+            response("200 OK", &["Set-Cookie: session=abc; Path=/"], ""),
+        );
+    }
+
+    fn login_then(next: String) -> (AppClient, mpsc::Receiver<String>) {
+        let mut responses = vec![next];
+        logged_in(&mut responses);
+        let (url, rx) = stub(responses);
+        let mut client = AppClient::new(url).unwrap();
+        client.log_in("a@b.c", "pw").unwrap();
+        rx.recv().unwrap();
+        (client, rx)
+    }
+
+    #[test]
+    fn log_in_succeeds_and_create_cards_sends_the_cookie() {
+        let (client, rx) = login_then(response("303 See Other", &["Location: /cards"], ""));
+        client.create_cards(&[card()], "word").unwrap();
+        let head = rx.recv().unwrap().to_lowercase();
+        assert!(head.starts_with("post /cards/bulk"), "{head}");
+        assert!(head.contains("cookie: session=abc"), "{head}");
+    }
+
+    #[test]
+    fn log_in_without_a_cookie_is_an_error() {
+        let (url, _rx) = stub(vec![response("200 OK", &[], "")]);
+        let err = AppClient::new(url)
+            .unwrap()
+            .log_in("a@b.c", "pw")
+            .unwrap_err();
+        assert!(err.contains("no session cookie in response"), "{err}");
+    }
+
+    #[test]
+    fn log_in_rejection_reports_status_and_body() {
+        let (url, _rx) = stub(vec![response("401 Unauthorized", &[], "bad password")]);
+        let err = AppClient::new(url)
+            .unwrap()
+            .log_in("a@b.c", "pw")
+            .unwrap_err();
+        assert!(err.contains("401") && err.contains("bad password"), "{err}");
+    }
+
+    #[test]
+    fn create_cards_login_redirect_means_expired_session() {
+        let (client, _rx) = login_then(response("303 See Other", &["Location: /login"], ""));
+        let err = client.create_cards(&[card()], "word").unwrap_err();
+        assert!(err.contains("invalid or expired"), "{err}");
+    }
+
+    #[test]
+    fn create_cards_error_redirect_means_rejected() {
+        let (client, _rx) =
+            login_then(response("303 See Other", &["Location: /cards?error=x"], ""));
+        let err = client.create_cards(&[card()], "word").unwrap_err();
+        assert!(err.contains("rejected"), "{err}");
     }
 }
