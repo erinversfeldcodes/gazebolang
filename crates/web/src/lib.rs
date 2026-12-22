@@ -24,6 +24,7 @@ pub mod trainer_sound_spelling;
 pub mod trainer_spelling;
 pub mod wiki;
 pub mod wiki_editor;
+pub mod wiki_ui;
 
 #[cfg(feature = "hydrate")]
 #[wasm_bindgen::prelude::wasm_bindgen]
