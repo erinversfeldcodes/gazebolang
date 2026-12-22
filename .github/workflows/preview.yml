@@ -587,7 +587,7 @@ jobs:
           # was closed before its first push finished deploying).
           tigris buckets delete "gazebo-cards-pr-${{ github.event.number }}" --yes || true
       - name: Destroy Fly preview app
-        uses: superfly/fly-pr-review-apps@25d03647fb817d35034ce9019429c597940ee0d8 # main
+        uses: superfly/fly-pr-review-apps@5d90433e786ce884b9ce0b172106007989c6099d # main
         with:
           name: gazebo-pr-${{ github.event.number }}
         env:
