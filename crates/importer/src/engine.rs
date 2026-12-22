@@ -576,4 +576,52 @@ mod tests {
         let msg = gpt_oss_system_message("low");
         assert!(msg.contains("# Valid channels: analysis, commentary, final."));
     }
+
+    #[test]
+    fn find_subslice_empty_needle_is_none() {
+        assert_eq!(find_subslice(b"abc", b""), None);
+        assert_eq!(find_subslice(b"", b""), None);
+    }
+
+    #[test]
+    fn find_subslice_needle_longer_than_haystack_is_none() {
+        assert_eq!(find_subslice(b"ab", b"abc"), None);
+    }
+
+    #[test]
+    fn find_subslice_needle_at_start() {
+        assert_eq!(find_subslice(b"abcdef", b"abc"), Some(0));
+    }
+
+    #[test]
+    fn find_subslice_needle_at_very_end() {
+        let hay = b"abcdef";
+        let needle = b"def";
+        assert_eq!(find_subslice(hay, needle), Some(hay.len() - needle.len()));
+    }
+
+    #[test]
+    fn find_subslice_needle_is_whole_haystack() {
+        assert_eq!(find_subslice(b"abc", b"abc"), Some(0));
+    }
+
+    #[test]
+    fn find_subslice_returns_first_of_two_occurrences() {
+        assert_eq!(find_subslice(b"xabyab", b"ab"), Some(1));
+    }
+
+    #[test]
+    fn find_subslice_absent_needle_is_none() {
+        assert_eq!(find_subslice(b"abcdef", b"xyz"), None);
+        assert_eq!(find_subslice(b"abcdef", b"abd"), None);
+    }
+
+    #[test]
+    fn find_subslice_searches_invalid_utf8_as_bytes() {
+        let hay = [0x41, 0xFF, 0xFE, 0xC3, 0x28, 0xFF, 0xFE];
+        // 0xFF and 0xFE never occur in valid UTF-8, so `hay` is not text.
+        assert_eq!(find_subslice(&hay, &[0xFF, 0xFE]), Some(1));
+        assert_eq!(find_subslice(&hay, &[0xC3, 0x28]), Some(3));
+        assert_eq!(find_subslice(&hay, &[0xFE, 0xFE]), None);
+    }
 }
